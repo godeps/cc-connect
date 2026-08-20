@@ -267,7 +267,11 @@ func (p *Platform) handleEvent(evt socketmode.Event) {
 				sessionKey := p.buildSessionKey(ev.Channel, ev.User, threadTS)
 				ts := ev.TimeStamp
 
-				images, audio, docFiles := p.processSlackFileShares(ev.Files)
+				var shareFiles []slackevents.File
+				if cb, ok := data.Data.(*slackevents.EventsAPICallbackEvent); ok {
+					shareFiles = parseSlackInnerEventFiles(cb.InnerEvent)
+				}
+				images, audio, docFiles := p.processSlackFileShares(shareFiles)
 
 				if ev.Text == "" && len(images) == 0 && audio == nil && len(docFiles) == 0 {
 					return
@@ -503,7 +507,7 @@ func (p *Platform) SendImage(ctx context.Context, rctx any, img core.ImageAttach
 		name = "image.png"
 	}
 
-	_, err := p.client.UploadFileV2Context(ctx, slack.UploadFileV2Parameters{
+	_, err := p.client.UploadFileContext(ctx, slack.UploadFileParameters{
 		Reader:          bytes.NewReader(img.Data),
 		FileSize:        len(img.Data),
 		Filename:        name,
@@ -544,7 +548,7 @@ func (p *Platform) SendFile(ctx context.Context, rctx any, file core.FileAttachm
 		name = "attachment"
 	}
 
-	_, err := p.client.UploadFileV2Context(ctx, slack.UploadFileV2Parameters{
+	_, err := p.client.UploadFileContext(ctx, slack.UploadFileParameters{
 		Reader:          bytes.NewReader(file.Data),
 		FileSize:        len(file.Data),
 		Filename:        name,
