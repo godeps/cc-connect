@@ -1,5 +1,5 @@
 APP        := cc-connect
-MODULE     := github.com/chenhg5/cc-connect
+MODULE     := github.com/godeps/cc-connect
 CMD        := ./cmd/cc-connect
 DIST       := dist
 

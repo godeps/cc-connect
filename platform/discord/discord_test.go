@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"github.com/bwmarrin/discordgo"
-	"github.com/chenhg5/cc-connect/core"
+	"github.com/godeps/cc-connect/core"
 )
 
 // ── Thread tests (upstream) ──────────────────────────────────

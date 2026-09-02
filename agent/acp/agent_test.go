@@ -3,7 +3,7 @@ package acp
 import (
 	"testing"
 
-	"github.com/chenhg5/cc-connect/core"
+	"github.com/godeps/cc-connect/core"
 )
 
 func TestNew_DisplayNameDefault(t *testing.T) {

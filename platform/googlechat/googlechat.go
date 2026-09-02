@@ -29,7 +29,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/chenhg5/cc-connect/core"
+	"github.com/godeps/cc-connect/core"
 
 	"cloud.google.com/go/pubsub/v2"
 	"golang.org/x/oauth2"

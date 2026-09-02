@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/chenhg5/cc-connect/agent/antigravityhook"
-	"github.com/chenhg5/cc-connect/core"
+	"github.com/godeps/cc-connect/agent/antigravityhook"
+	"github.com/godeps/cc-connect/core"
 )
 
 func TestAgyPermissionBridgePreservesHooksAndRelaysDecisions(t *testing.T) {

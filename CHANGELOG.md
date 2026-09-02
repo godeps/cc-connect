@@ -100,7 +100,7 @@ to affect existing configs:**
 ```bash
 npm i -g cc-connect@1.3.3
 # or
-go install github.com/chenhg5/cc-connect/cmd/cc-connect@v1.3.3
+go install github.com/godeps/cc-connect/cmd/cc-connect@v1.3.3
 ```
 
 Coming from a `v1.3.3-beta.*`: this is a small fix-only upgrade. No config change

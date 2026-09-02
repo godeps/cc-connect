@@ -19,8 +19,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/chenhg5/cc-connect/tests/blackbox/helper"
-	bbplatform "github.com/chenhg5/cc-connect/tests/blackbox/platform"
+	"github.com/godeps/cc-connect/tests/blackbox/helper"
+	bbplatform "github.com/godeps/cc-connect/tests/blackbox/platform"
 )
 
 const p2CmdTimeout = 30 * time.Second

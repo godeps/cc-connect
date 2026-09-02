@@ -13,7 +13,7 @@ const PACKAGE = require("./package.json");
 const VERSION = `v${PACKAGE.version}`;
 const NAME = "cc-connect";
 
-const GITHUB_REPO = "chenhg5/cc-connect";
+const GITHUB_REPO = "godeps/cc-connect";
 const GITEE_REPO = "cg33/cc-connect";
 
 const PLATFORM_MAP = {

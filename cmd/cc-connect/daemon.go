@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/chenhg5/cc-connect/daemon"
+	"github.com/godeps/cc-connect/daemon"
 )
 
 func runDaemon(args []string) {

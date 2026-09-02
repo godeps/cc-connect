@@ -3,5 +3,5 @@
 package main
 
 import (
-	_ "github.com/chenhg5/cc-connect/platform/wps-agentspace"
+	_ "github.com/godeps/cc-connect/platform/wps-agentspace"
 )

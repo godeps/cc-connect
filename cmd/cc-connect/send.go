@@ -14,8 +14,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/chenhg5/cc-connect/config"
-	"github.com/chenhg5/cc-connect/core"
+	"github.com/godeps/cc-connect/config"
+	"github.com/godeps/cc-connect/core"
 )
 
 func runSend(args []string) {

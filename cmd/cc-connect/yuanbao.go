@@ -6,8 +6,8 @@ import (
 	"os"
 	"strings"
 
-	"github.com/chenhg5/cc-connect/config"
-	"github.com/chenhg5/cc-connect/platform/yuanbao"
+	"github.com/godeps/cc-connect/config"
+	"github.com/godeps/cc-connect/platform/yuanbao"
 )
 
 func runYuanbao(args []string) {
