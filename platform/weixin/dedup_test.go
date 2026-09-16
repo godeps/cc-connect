@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/chenhg5/cc-connect/core"
+	"github.com/godeps/cc-connect/core"
 )
 
 // TestPickBool covers the boolean parsing helper used for the new
