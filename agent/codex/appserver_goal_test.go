@@ -111,6 +111,9 @@ func TestAppServerGoalWithInstalledCodex(t *testing.T) {
 	if bin == "" {
 		t.Skip("set CC_CONNECT_CODEX_PROTOCOL_TEST_BIN to test the installed app-server")
 	}
+	// The test provider lives on loopback, including when the host uses an outbound proxy.
+	t.Setenv("NO_PROXY", "localhost,127.0.0.1,::1")
+	t.Setenv("no_proxy", "localhost,127.0.0.1,::1")
 	var requests atomic.Int32
 	var holdAfter atomic.Int32
 	holdAfter.Store(3)
