@@ -1,6 +1,7 @@
 package codex
 
 import (
+	"os"
 	"testing"
 
 	"github.com/godeps/cc-connect/core"
@@ -70,15 +71,37 @@ func TestNormalizeAppServerURL_EmptyDefaultsToStdio(t *testing.T) {
 	}
 }
 
-func TestWorkspaceAgentOptions_PreservesStdIOAppServerURL(t *testing.T) {
-	a := &Agent{
-		backend:      "app_server",
-		appServerURL: normalizeAppServerURL("stdio"),
+func TestWorkspaceAgentOptions_PreservesWorkspaceDependencies(t *testing.T) {
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtimeRoot := t.TempDir()
+	original, err := New(map[string]any{
+		"cmd":                            []string{bin},
+		"backend":                        "app_server",
+		"app_server_url":                 "stdio",
+		"workspace_dependencies":         true,
+		"workspace_dependencies_runtime": runtimeRoot,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recreated, err := New(original.(*Agent).WorkspaceAgentOptions())
+	if err != nil {
+		t.Fatal(err)
 	}
 
-	opts := a.WorkspaceAgentOptions()
-	if got := opts["app_server_url"]; got != "stdio://" {
-		t.Fatalf("WorkspaceAgentOptions()[app_server_url] = %#v, want stdio://", got)
+	opts := recreated.(*Agent).WorkspaceAgentOptions()
+	for key, want := range map[string]any{
+		"backend":                        "app_server",
+		"app_server_url":                 "stdio://",
+		"workspace_dependencies":         true,
+		"workspace_dependencies_runtime": runtimeRoot,
+	} {
+		if got := opts[key]; got != want {
+			t.Errorf("recreated workspace option %q = %#v, want %#v", key, got, want)
+		}
 	}
 }
 
@@ -117,6 +140,12 @@ func TestIsCodexChatModel(t *testing.T) {
 		{"gpt-5.6-sol", true},
 		{"gpt-5.6-terra", true},
 		{"gpt-5.6-luna", true},
+
+		// GPT-6 and GPT-6.1 remain discoverable via /v1/models.
+		{"gpt-6-astra", true},
+		{"gpt-6-sol", true},
+		{"gpt-6-luna", true},
+		{"gpt-6.1-sol", true},
 
 		// Case insensitivity (defensive; ids from /v1/models are usually lower).
 		{"GPT-5.6", true},

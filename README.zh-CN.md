@@ -30,7 +30,7 @@
 </p>
 
 <p align="center">
-  <a href="./README.md">English</a> | <a href="./README.zh-CN.md">中文</a>
+  <a href="./README.md">English</a> | <a href="./README.zh-CN.md">中文</a> | <a href="./README.ru.md">Русский</a>
 </p>
 
 <p align="center">
@@ -53,7 +53,7 @@
 
 通过 cc-connect，你可以将本地运行的 Kimi CLI 连接到飞书、钉钉、Telegram、Slack、Discord、企业微信等即时通讯工具，随时让 Kimi 阅读和修改代码、排查问题、执行命令与处理自动化任务。
 
-**cc-connect 已支持 Kimi CLI。立即体验 **[Kimi Code 订阅](https://www.kimi.com/code/?aff=cc-connect)**，或前往 Kimi 开放平台（[中文站](https://platform.kimi.com?track_id=track-78c5d46574a54286a4ff42f7331272ba&aff=cc-connect)｜[Global](https://platform.kimi.ai?track_id=track-dd37b0bea7a64b99b3fe2217b398e20b&aff=cc-connect)）使用 API。
+cc-connect 已支持 Kimi CLI。立即体验 **Kimi Code 订阅**（[中文站](https://www.kimi.com/code?aff=cc-connect)｜[Global](https://www.kimi.ai/code?aff=cc-connect)），或前往 Kimi 开放平台（[中文站](https://platform.kimi.com?track_id=track-78c5d46574a54286a4ff42f7331272ba&aff=cc-connect)｜[Global](https://platform.kimi.ai?track_id=track-dd37b0bea7a64b99b3fe2217b398e20b&aff=cc-connect)）使用 API。
 
 ---
 
@@ -467,6 +467,7 @@ cc-connect update --pre     # 含预发布版本
 | Platform | 钉钉 | ✅ Stream — 无需公网 IP |
 | Platform | WPS 协作 | ✅ WebSocket — 无需公网 IP |
 | Platform | Telegram | ✅ Long Polling — 无需公网 IP |
+| Platform | MAX | ✅ 测试使用长轮询 / 生产使用 HTTPS Webhook |
 | Platform | Slack | ✅ Socket Mode — 无需公网 IP |
 | Platform | Discord | ✅ Gateway — 无需公网 IP |
 | Platform | 微博 | ✅ WebSocket — 无需公网 IP |
@@ -486,6 +487,7 @@ cc-connect update --pre     # 含预发布版本
 | 钉钉 | [docs/dingtalk.md](docs/dingtalk.md) | Stream | 不需要 |
 | WPS 协作 | [docs/wps-xiezuo.md](docs/wps-xiezuo.md) | WebSocket | 不需要 |
 | Telegram | [docs/telegram.md](docs/telegram.md) | Long Polling | 不需要 |
+| MAX | [快速入门](docs/max.md) · [部署指南](docs/max-webhook.md) | 长轮询 / Webhook | 长轮询不需要；Webhook 需要公网 HTTPS 地址 |
 | Slack | [docs/slack.md](docs/slack.md) | Socket Mode | 不需要 |
 | Discord | [docs/discord.md](docs/discord.md) | Gateway | 不需要 |
 | 微博 | [docs/weibo.md](docs/weibo.md) | WebSocket | 不需要 |

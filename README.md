@@ -30,7 +30,7 @@
 </p>
 
 <p align="center">
-  <a href="./README.md">English</a> | <a href="./README.zh-CN.md">中文</a>
+  <a href="./README.md">English</a> | <a href="./README.zh-CN.md">中文</a> | <a href="./README.ru.md">Русский</a>
 </p>
 
 <p align="center">
@@ -53,7 +53,7 @@ Thanks to [Kimi](https://www.kimi.com/code/?aff=cc-connect) for sponsoring this 
 
 With cc-connect, you can bring Kimi CLI from your local machine into Feishu/Lark, DingTalk, Telegram, Slack, Discord, WeCom, and other instant messaging tools. Wherever you are, you can continue working on local projects through chat and ask Kimi to inspect or modify code, troubleshoot issues, run commands, and handle automation tasks.
 
-**cc-connect already supports Kimi CLI. Try the **[Kimi Code subscription](https://www.kimi.com/code/?aff=cc-connect)**, or use the API through the Kimi Open Platform ([中文站](https://platform.kimi.com?track_id=track-78c5d46574a54286a4ff42f7331272ba&aff=cc-connect) | [Global](https://platform.kimi.ai?track_id=track-dd37b0bea7a64b99b3fe2217b398e20b&aff=cc-connect)).
+cc-connect already supports Kimi CLI. Try a **Kimi Code plan** ([中文站](https://www.kimi.com/code?aff=cc-connect) | [Global](https://www.kimi.ai/code?aff=cc-connect)), or use the **API** through the Kimi Open Platform ([中文站](https://platform.kimi.com?track_id=track-78c5d46574a54286a4ff42f7331272ba&aff=cc-connect) | [Global](https://platform.kimi.ai?track_id=track-dd37b0bea7a64b99b3fe2217b398e20b&aff=cc-connect)).
 
 ---
 
@@ -469,6 +469,7 @@ cc-connect update --pre     # Include pre-releases
 | Platform | DingTalk | ✅ Stream — no public IP needed |
 | Platform | WPS Xiezuo | ✅ WebSocket — no public IP needed |
 | Platform | Telegram | ✅ Long Polling — no public IP needed |
+| Platform | MAX | ✅ Long Polling for testing / HTTPS Webhook for production |
 | Platform | Slack | ✅ Socket Mode — no public IP needed |
 | Platform | Discord | ✅ Gateway — no public IP needed |
 | Platform | Weibo | ✅ WebSocket — no public IP needed |
@@ -488,6 +489,7 @@ cc-connect update --pre     # Include pre-releases
 | DingTalk | [docs/dingtalk.md](docs/dingtalk.md) | Stream | No |
 | WPS Xiezuo | [docs/wps-xiezuo.md](docs/wps-xiezuo.md) | WebSocket | No |
 | Telegram | [docs/telegram.md](docs/telegram.md) | Long Polling | No |
+| MAX | [Quick start](docs/max.md) · [Deployment](docs/max-webhook.md) | Long Polling / Webhook | No (polling) / public HTTPS URL (webhook) |
 | Slack | [docs/slack.md](docs/slack.md) | Socket Mode | No |
 | Google Chat | [docs/googlechat.md](docs/googlechat.md) | Cloud Pub/Sub | No |
 | Discord | [docs/discord.md](docs/discord.md) | Gateway | No |

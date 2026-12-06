@@ -27,6 +27,19 @@ func init() {
 type replyContext struct {
 	channel   string
 	timestamp string // thread_ts for threading replies
+	msgTS     string // ts of the message that triggered this turn (reaction target)
+}
+
+// reactionTS returns the timestamp reactions should target: the triggering
+// message itself when known, otherwise the thread root. This matters in
+// threads, where the root can be an unrelated message posted days earlier by
+// someone else — the working indicator belongs on the message that summoned
+// the bot.
+func (rc replyContext) reactionTS() string {
+	if rc.msgTS != "" {
+		return rc.msgTS
+	}
+	return rc.timestamp
 }
 
 type Platform struct {
@@ -34,6 +47,8 @@ type Platform struct {
 	appToken         string
 	allowFrom        string
 	sessionScope     string // "user" (default) | "channel" | "thread"
+	apiURL           string // Web API root override (base_url); "" = SDK default
+	dmThreads        bool   // dm_threads: thread top-level DMs like top-level channel messages
 	client           *slack.Client
 	socket           *socketmode.Client
 	handler          core.MessageHandler
@@ -41,6 +56,12 @@ type Platform struct {
 	channelNameCache map[string]string
 	channelCacheMu   sync.RWMutex
 	userNameCache    sync.Map // userID -> display name
+	// dedup drops the second delivery of a message that Slack reports through
+	// more than one subscription. A message that @-mentions the bot arrives as
+	// BOTH an app_mention event and a message event, and the two are handled
+	// independently below; without this guard each mention starts a turn and
+	// then queues a duplicate against the still-busy session.
+	dedup core.MessageDedup
 }
 
 func New(opts map[string]any) (core.Platform, error) {
@@ -51,6 +72,22 @@ func New(opts map[string]any) (core.Platform, error) {
 	shareSessionInChannel, _ := opts["share_session_in_channel"].(bool)
 	if botToken == "" || appToken == "" {
 		return nil, fmt.Errorf("slack: bot_token and app_token are required")
+	}
+	apiURL, err := apiURLOption(opts)
+	if err != nil {
+		return nil, err
+	}
+	dmThreads := false
+	if v, present := opts["dm_threads"]; present && v != nil {
+		b, ok := v.(bool)
+		if !ok {
+			return nil, fmt.Errorf("slack: dm_threads must be a boolean, got %T", v)
+		}
+		dmThreads = b
+	}
+	if apiURL != "" {
+		// Log where both tokens will go, so a typo in base_url is visible.
+		slog.Info("slack: using custom Web API root", "base_url", describeAPIURL(apiURL))
 	}
 	scope := normalizeSessionScope(opts["session_scope"], shareSessionInChannel)
 	if scope == "thread" {
@@ -63,6 +100,8 @@ func New(opts map[string]any) (core.Platform, error) {
 		appToken:         appToken,
 		allowFrom:        allowFrom,
 		sessionScope:     scope,
+		apiURL:           apiURL,
+		dmThreads:        dmThreads,
 		channelNameCache: make(map[string]string),
 	}, nil
 }
@@ -114,6 +153,16 @@ func (p *Platform) buildSessionKey(channel, user, threadTS string) string {
 	}
 }
 
+// dedupKey identifies one Slack message. A message ts is only unique within its
+// channel, so both parts are needed. An empty ts yields an empty key, which
+// core.MessageDedup never treats as a duplicate.
+func dedupKey(channel, ts string) string {
+	if ts == "" {
+		return ""
+	}
+	return channel + ":" + ts
+}
+
 // threadRootTS returns the thread parent timestamp for an event: the existing
 // thread_ts when the message is already in a thread, otherwise the message's
 // own ts (which becomes the thread root once the bot replies in-thread).
@@ -129,9 +178,7 @@ func (p *Platform) Name() string { return "slack" }
 func (p *Platform) Start(handler core.MessageHandler) error {
 	p.handler = handler
 
-	p.client = slack.New(p.botToken,
-		slack.OptionAppLevelToken(p.appToken),
-	)
+	p.client = p.newClient()
 	p.socket = socketmode.New(p.client)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -179,6 +226,16 @@ func (p *Platform) handleEvent(evt socketmode.Event) {
 					return
 				}
 
+				// Editing a mention re-fires a fresh app_mention with Edited set;
+				// ignore it rather than reprocessing the edit as a new prompt.
+				// This also drops edit-to-add-mention (a message edited to newly
+				// @-mention the bot) — an accepted limitation, matching how
+				// Telegram and Discord ignore all inbound edits.
+				if ev.Edited != nil {
+					slog.Debug("slack: ignoring edited app_mention", "user", ev.User, "channel", ev.Channel)
+					return
+				}
+
 				if ts := ev.TimeStamp; ts != "" {
 					if dotIdx := strings.IndexByte(ts, '.'); dotIdx > 0 {
 						if sec, err := strconv.ParseInt(ts[:dotIdx], 10, 64); err == nil {
@@ -197,15 +254,23 @@ func (p *Platform) handleEvent(evt socketmode.Event) {
 					return
 				}
 
+				if p.dedup.IsDuplicate(dedupKey(ev.Channel, ev.TimeStamp)) {
+					slog.Debug("slack: duplicate message ignored", "source", "app_mention",
+						"channel", ev.Channel, "ts", ev.TimeStamp)
+					return
+				}
+
 				threadTS := threadRootTS(ev.ThreadTimeStamp, ev.TimeStamp)
 				sessionKey := p.buildSessionKey(ev.Channel, ev.User, threadTS)
 
 				var shareFiles []slackevents.File
+				var richExtra string
 				if cb, ok := data.Data.(*slackevents.EventsAPICallbackEvent); ok {
 					shareFiles = parseSlackInnerEventFiles(cb.InnerEvent)
+					richExtra = extractRichContent(cb.InnerEvent, ev.TimeStamp)
 				}
 				images, audio, docFiles := p.processSlackFileShares(shareFiles)
-				content := stripAppMentionText(ev.Text)
+				content := appendRichContent(stripAppMentionText(ev.Text), richExtra)
 				if content == "" && len(images) == 0 && audio == nil && len(docFiles) == 0 {
 					return
 				}
@@ -218,7 +283,7 @@ func (p *Platform) handleEvent(evt socketmode.Event) {
 					Files:     docFiles,
 					Audio:     audio,
 					MessageID: ev.TimeStamp,
-					ReplyCtx:  replyContext{channel: ev.Channel, timestamp: threadTS},
+					ReplyCtx:  replyContext{channel: ev.Channel, timestamp: threadTS, msgTS: ev.TimeStamp},
 				}
 				p.handler(p, msg)
 
@@ -259,11 +324,18 @@ func (p *Platform) handleEvent(evt socketmode.Event) {
 					return
 				}
 
+				if p.dedup.IsDuplicate(dedupKey(ev.Channel, ev.TimeStamp)) {
+					slog.Debug("slack: duplicate message ignored", "source", "message",
+						"channel", ev.Channel, "ts", ev.TimeStamp)
+					return
+				}
+
 				// Use the same timestamp the reply will be routed to
 				// (assistantOrThreadTS): thread root in a thread, the message ts
 				// for a top-level channel message, and "" for a top-level DM —
-				// so DMs fall back to the user-scoped key and stay continuous.
-				threadTS := assistantOrThreadTS(ev)
+				// so DMs fall back to the user-scoped key and stay continuous,
+				// unless dm_threads is set, in which case they are threaded too.
+				threadTS := assistantOrThreadTS(ev, p.dmThreads)
 				sessionKey := p.buildSessionKey(ev.Channel, ev.User, threadTS)
 				ts := ev.TimeStamp
 
@@ -273,7 +345,13 @@ func (p *Platform) handleEvent(evt socketmode.Event) {
 				}
 				images, audio, docFiles := p.processSlackFileShares(shareFiles)
 
-				if ev.Text == "" && len(images) == 0 && audio == nil && len(docFiles) == 0 {
+				var richExtra string
+				if cb, ok := data.Data.(*slackevents.EventsAPICallbackEvent); ok {
+					richExtra = extractRichContent(cb.InnerEvent, ev.TimeStamp)
+				}
+				text := appendRichContent(ev.Text, richExtra)
+
+				if text == "" && len(images) == 0 && audio == nil && len(docFiles) == 0 {
 					return
 				}
 
@@ -281,9 +359,9 @@ func (p *Platform) handleEvent(evt socketmode.Event) {
 					SessionKey: sessionKey, Platform: "slack",
 					UserID: ev.User, UserName: p.resolveUserName(ev.User),
 					ChatName: p.resolveChannelNameForMsg(ev.Channel),
-					Content:  ev.Text, Images: images, Files: docFiles, Audio: audio,
+					Content:  text, Images: images, Files: docFiles, Audio: audio,
 					MessageID: ts,
-					ReplyCtx:  replyContext{channel: ev.Channel, timestamp: threadTS},
+					ReplyCtx:  replyContext{channel: ev.Channel, timestamp: threadTS, msgTS: ts},
 				}
 				p.handler(p, msg)
 			}
@@ -320,7 +398,7 @@ func (p *Platform) handleEvent(evt socketmode.Event) {
 			Content:  content,
 			ReplyCtx: replyContext{channel: cmd.ChannelID},
 		}
-		slog.Debug("slack: slash command", "command", cmd.Command, "text", cmd.Text, "user", cmd.UserID)
+		slog.Debug("slack: slash command", "command", cmd.Command, "text_len", len(cmd.Text), "user", cmd.UserID)
 		p.handler(p, msg)
 
 	case socketmode.EventTypeConnecting:
@@ -438,14 +516,17 @@ func slackFileDisplayName(f slackevents.File) string {
 // preserving the old behavior of keeping conversations in threads.
 //
 // For DM messages (channel_type=im) that are not in an Assistant thread:
-// return empty so replies go top-level (natural 1-on-1 conversation).
-func assistantOrThreadTS(ev *slackevents.MessageEvent) string {
+// return empty so replies go top-level (natural 1-on-1 conversation), unless
+// dmThreads is set (the dm_threads option): then a top-level DM is treated like
+// a top-level channel message, so the reply is threaded under it and, with
+// session_scope = "thread", that thread is its own session.
+func assistantOrThreadTS(ev *slackevents.MessageEvent, dmThreads bool) string {
 	if ev.ThreadTimeStamp != "" {
 		// Already in a thread (Assistant Chat tab or regular thread reply).
 		return ev.ThreadTimeStamp
 	}
-	// For non-DM channels, thread under the user's message.
-	if ev.ChannelType != "im" {
+	// For non-DM channels (and DMs when dm_threads is on), thread under the user's message.
+	if ev.ChannelType != "im" || dmThreads {
 		return ev.TimeStamp
 	}
 	// DM top-level: top-level reply is natural.
@@ -578,7 +659,7 @@ func (p *Platform) downloadSlackFile(url string) ([]byte, error) {
 	// Check if we got an unexpected status code (e.g., redirect to login page)
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return nil, fmt.Errorf("download failed with status %d: %s", resp.StatusCode, string(body))
+		return nil, core.HTTPError("slack: download", resp.StatusCode, body, p.botToken)
 	}
 
 	data, err := io.ReadAll(resp.Body)
@@ -588,7 +669,7 @@ func (p *Platform) downloadSlackFile(url string) ([]byte, error) {
 
 	// Basic sanity check: detect if we received HTML instead of binary data
 	if len(data) > 0 && (bytes.HasPrefix(data, []byte("<!DOCTYPE")) || bytes.HasPrefix(data, []byte("<html"))) {
-		return nil, fmt.Errorf("received HTML response (likely missing auth); first 100 bytes: %s", string(data[:min(100, len(data))]))
+		return nil, fmt.Errorf("received HTML response (likely missing auth, body_bytes=%d)", len(data))
 	}
 
 	return data, nil
@@ -685,11 +766,11 @@ func (p *Platform) FormattingInstructions() string {
 // All reactions are removed when the returned stop function is called.
 func (p *Platform) StartTyping(ctx context.Context, rctx any) (stop func()) {
 	rc, ok := rctx.(replyContext)
-	if !ok || rc.channel == "" || rc.timestamp == "" {
+	if !ok || rc.channel == "" || rc.reactionTS() == "" {
 		return func() {}
 	}
 
-	ref := slack.ItemRef{Channel: rc.channel, Timestamp: rc.timestamp}
+	ref := slack.ItemRef{Channel: rc.channel, Timestamp: rc.reactionTS()}
 	var mu sync.Mutex
 	var added []string
 
