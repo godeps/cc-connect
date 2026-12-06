@@ -2,6 +2,7 @@ package claudecode
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -862,6 +863,11 @@ func TestExtractStringContent(t *testing.T) {
 // whether the ID has a session file under THIS project's per-project
 // directory. These tests pin the helper directly.
 
+func validateSessionIDInProject(configHome, workDir, sessionID string) bool {
+	agent := &Agent{workDir: workDir, configEnv: []string{"CLAUDE_CONFIG_DIR=" + configHome}}
+	return agent.ValidateSessionID(context.Background(), sessionID)
+}
+
 // TestValidateSessionIDInProject_ValidSession ensures a known-good
 // sessionID in the project's directory validates true.
 func TestValidateSessionIDInProject_ValidSession(t *testing.T) {
@@ -1387,5 +1393,47 @@ func TestToolResultMaxLenOption(t *testing.T) {
 		if got := agent.(*Agent).toolResultMaxLen; got != tc.want {
 			t.Fatalf("tool_result_max_len %v: got %d, want %d", tc.value, got, tc.want)
 		}
+	}
+}
+
+func TestCustomSessionDirectoryStaysBoundToWorkspace(t *testing.T) {
+	dir, work := t.TempDir(), t.TempDir()
+	const id = "native-session"
+	const transcript = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"earlier conversation\"}}\n"
+	if err := os.WriteFile(filepath.Join(dir, id+".jsonl"), []byte(transcript), 0600); err != nil {
+		t.Fatal(err)
+	}
+	agent, err := New(map[string]any{"work_dir": work, "cmd": os.Args[0], "cc_data_dir": t.TempDir(), "session_dirs": map[string]any{work: dir}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := agent.(*Agent)
+	ctx := context.Background()
+	if !a.ValidateSessionID(ctx, id) {
+		t.Fatal("missing native transcript")
+	}
+	history, err := a.GetSessionHistory(ctx, id, 10)
+	if err != nil || len(history) != 1 {
+		t.Fatalf("history count=%d err=%v", len(history), err)
+	}
+	sessions, err := a.ListSessions(ctx)
+	if err != nil || len(sessions) != 1 || sessions[0].ID != id {
+		t.Fatalf("sessions=%v err=%v", sessions, err)
+	}
+	opts := a.WorkspaceAgentOptions()
+	opts["work_dir"] = t.TempDir()
+	opts["cc_data_dir"] = t.TempDir()
+	other, err := New(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if other.(*Agent).ValidateSessionID(ctx, id) {
+		t.Fatal("native transcript was visible in another workspace")
+	}
+	if err := a.DeleteSession(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if a.ValidateSessionID(ctx, id) {
+		t.Fatal("deleted transcript still visible")
 	}
 }

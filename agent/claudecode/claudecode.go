@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -37,10 +38,11 @@ func init() {
 //   - "bypassPermissions": auto-approve everything (alias: yolo)
 type Agent struct {
 	workDir             string
-	cmd                 string   // CLI binary name (default: "claude")
-	cliExtraArgs        []string // extra args parsed from cmd (e.g. ["code", "-t", "foo"])
-	configEnv           []string // env vars from [projects.agent.options.env] — persists across SetSessionEnv calls
-	cmdArgsFlag         string   // if set, claude args are passed as a single string via this flag (e.g. "-a")
+	sessionDirs         map[string]string // explicit native transcript directory per absolute workspace
+	cmd                 string            // CLI binary name (default: "claude")
+	cliExtraArgs        []string          // extra args parsed from cmd (e.g. ["code", "-t", "foo"])
+	configEnv           []string          // env vars from [projects.agent.options.env] — persists across SetSessionEnv calls
+	cmdArgsFlag         string            // if set, claude args are passed as a single string via this flag (e.g. "-a")
 	model               string
 	reasoningEffort     string // "low" | "medium" | "high" | "max"
 	mode                string // "default" | "acceptEdits" | "plan" | "auto" | "bypassPermissions" | "dontAsk"
@@ -142,6 +144,10 @@ func New(opts map[string]any) (core.Agent, error) {
 	}
 	if _, err := os.Stat(workDir); os.IsNotExist(err) {
 		return nil, fmt.Errorf("claudecode: work_dir %q does not exist", workDir)
+	}
+	sessionDirs, err := parseSessionDirs(opts["session_dirs"])
+	if err != nil {
+		return nil, err
 	}
 	cmd, cliExtraArgs := core.ParseCmdOpts(opts, "claude")
 	cmdArgsFlag, _ := opts["cmd_args_flag"].(string)
@@ -309,6 +315,7 @@ func New(opts map[string]any) (core.Agent, error) {
 
 	return &Agent{
 		workDir:             workDir,
+		sessionDirs:         sessionDirs,
 		cmd:                 cmd,
 		cliExtraArgs:        cliExtraArgs,
 		cmdArgsFlag:         cmdArgsFlag,
@@ -526,42 +533,73 @@ func (a *Agent) SetPlatformPrompt(prompt string) {
 // engine calls this and — on a false return — clears the ID and starts a
 // fresh session instead of reloading the wrong conversation.
 func (a *Agent) ValidateSessionID(_ context.Context, sessionID string) bool {
-	if sessionID == "" {
+	dir, err := a.projectSessionDir()
+	if err != nil || dir == "" || !validTranscriptID(sessionID) {
 		return false
 	}
-	homeDir := a.configHome()
-	if homeDir == "" {
-		return false
-	}
-	a.mu.RLock()
-	workDir := a.workDir
-	a.mu.RUnlock()
-	return validateSessionIDInProject(homeDir, workDir, sessionID)
+	info, err := os.Stat(filepath.Join(dir, sessionID+".jsonl"))
+	return err == nil && info.Mode().IsRegular()
 }
 
-// validateSessionIDInProject checks whether sessionID has a .jsonl file
-// under the per-project directory that Claude Code derives from workDir.
-// configHome is the Claude config directory (~/.claude or a per-project
-// CLAUDE_CONFIG_DIR). Split out from (*Agent).ValidateSessionID so the logic
-// can be unit tested without touching the real $HOME.
-func validateSessionIDInProject(configHome, workDir, sessionID string) bool {
-	if sessionID == "" {
-		return false
+// Wrappers using the Claude message protocol can keep transcripts in another
+// directory layout. Bind each override to its workspace so a /dir switch cannot
+// accidentally resume the previous workspace's conversation.
+func parseSessionDirs(raw any) (map[string]string, error) {
+	if raw == nil {
+		return nil, nil
 	}
-	if configHome == "" || workDir == "" {
-		return false
+	dirs := map[string]string{}
+	switch value := raw.(type) {
+	case map[string]string:
+		dirs = value
+	case map[string]any:
+		for work, entry := range value {
+			path, ok := entry.(string)
+			if !ok {
+				return nil, fmt.Errorf("claudecode: session_dirs[%q] must be a directory path", work)
+			}
+			dirs[work] = path
+		}
+	default:
+		return nil, fmt.Errorf("claudecode: session_dirs must map absolute workspace paths to transcript directories")
 	}
-	absWorkDir, err := filepath.Abs(workDir)
+	normalized := make(map[string]string, len(dirs))
+	for work, dir := range dirs {
+		if !filepath.IsAbs(work) || !filepath.IsAbs(dir) {
+			return nil, fmt.Errorf("claudecode: session_dirs requires absolute paths for workspace %q and its transcript directory", work)
+		}
+		key := filepath.Clean(work)
+		if _, ok := normalized[key]; ok {
+			return nil, fmt.Errorf("claudecode: duplicate session_dirs workspace %q", key)
+		}
+		normalized[key] = filepath.Clean(dir)
+	}
+	return normalized, nil
+}
+
+func validTranscriptID(id string) bool {
+	return id != "." && filepath.IsLocal(id) && filepath.Base(id) == id
+}
+
+func (a *Agent) projectSessionDir() (string, error) {
+	a.mu.RLock()
+	work := a.workDir
+	a.mu.RUnlock()
+	if work == "" {
+		return "", fmt.Errorf("claudecode: no workspace configured")
+	}
+	absolute, err := filepath.Abs(work)
 	if err != nil {
-		return false
+		return "", fmt.Errorf("claudecode: resolve work_dir: %w", err)
 	}
-	projectDir := findProjectDir(configHome, absWorkDir)
-	if projectDir == "" {
-		return false
+	if dir, ok := a.sessionDirs[absolute]; ok {
+		return dir, nil
 	}
-	path := filepath.Join(projectDir, sessionID+".jsonl")
-	_, err = os.Stat(path)
-	return err == nil
+	home := a.configHome()
+	if home == "" {
+		return "", fmt.Errorf("claudecode: cannot determine config home")
+	}
+	return findProjectDir(home, absolute), nil
 }
 
 // StartSession creates a persistent interactive Claude Code session.
@@ -609,20 +647,10 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 }
 
 func (a *Agent) ListSessions(ctx context.Context) ([]core.AgentSessionInfo, error) {
-	configHome := a.configHome()
-	if configHome == "" {
-		return nil, fmt.Errorf("claudecode: cannot determine config home")
-	}
-
-	a.mu.RLock()
-	workDir := a.workDir
-	a.mu.RUnlock()
-	absWorkDir, err := filepath.Abs(workDir)
+	projectDir, err := a.projectSessionDir()
 	if err != nil {
-		return nil, fmt.Errorf("claudecode: resolve work_dir: %w", err)
+		return nil, err
 	}
-
-	projectDir := findProjectDir(configHome, absWorkDir)
 	if projectDir == "" {
 		return nil, nil
 	}
@@ -666,18 +694,13 @@ func (a *Agent) ListSessions(ctx context.Context) ([]core.AgentSessionInfo, erro
 }
 
 func (a *Agent) DeleteSession(_ context.Context, sessionID string) error {
-	configHome := a.configHome()
-	if configHome == "" {
-		return fmt.Errorf("claudecode: cannot determine config home")
+	if !validTranscriptID(sessionID) {
+		return fmt.Errorf("invalid session ID")
 	}
-	a.mu.RLock()
-	workDir := a.workDir
-	a.mu.RUnlock()
-	absWorkDir, err := filepath.Abs(workDir)
+	projectDir, err := a.projectSessionDir()
 	if err != nil {
-		return fmt.Errorf("claudecode: resolve work_dir: %w", err)
+		return err
 	}
-	projectDir := findProjectDir(configHome, absWorkDir)
 	if projectDir == "" {
 		return fmt.Errorf("session not found")
 	}
@@ -796,15 +819,13 @@ func parseHistoryTimestamp(s string) (time.Time, error) {
 
 // GetSessionHistory reads the Claude Code JSONL transcript and returns user/assistant messages.
 func (a *Agent) GetSessionHistory(_ context.Context, sessionID string, limit int) ([]core.HistoryEntry, error) {
-	configHome := a.configHome()
-	if configHome == "" {
-		return nil, fmt.Errorf("claudecode: cannot determine config home")
+	if !validTranscriptID(sessionID) {
+		return nil, fmt.Errorf("invalid session ID")
 	}
-	a.mu.RLock()
-	workDir := a.workDir
-	a.mu.RUnlock()
-	absWorkDir, _ := filepath.Abs(workDir)
-	projectDir := findProjectDir(configHome, absWorkDir)
+	projectDir, err := a.projectSessionDir()
+	if err != nil {
+		return nil, err
+	}
 	if projectDir == "" {
 		return nil, fmt.Errorf("claudecode: project dir not found")
 	}
@@ -961,6 +982,9 @@ func (a *Agent) WorkspaceAgentOptions() map[string]any {
 
 	opts := map[string]any{
 		"mode": a.mode,
+	}
+	if len(a.sessionDirs) > 0 {
+		opts["session_dirs"] = maps.Clone(a.sessionDirs)
 	}
 	if len(a.configEnv) > 0 {
 		envMap := make(map[string]string, len(a.configEnv))
