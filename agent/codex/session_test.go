@@ -1422,6 +1422,49 @@ func TestTurnFailed_CapacityError_ExhaustsBudgetThenSurfaces(t *testing.T) {
 	}
 }
 
+func TestTurnFailed_CapacityRetryKeepsTurnReserved(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake codex script uses POSIX shell semantics")
+	}
+	original := codexCapacityRetryDelays
+	codexCapacityRetryDelays = []time.Duration{30 * time.Second}
+	t.Cleanup(func() { codexCapacityRetryDelays = original })
+	workDir, countFile := capacityRetryTestEnv(t)
+	t.Setenv("CODEX_FAKE_FAILURES", "1")
+	cs, err := newCodexSession(t.Context(), "codex", nil, workDir, "", "", "full-auto", "", "", nil, "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cs.Close() })
+	if err := cs.Send("original input", "", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	timeout := time.After(5 * time.Second)
+	for {
+		select {
+		case event := <-cs.Events():
+			if event.Type == core.EventError {
+				t.Fatal(event.Error)
+			}
+			if event.Type != core.EventThinking {
+				continue
+			}
+		case <-timeout:
+			t.Fatal("capacity retry did not start")
+		}
+		break
+	}
+	if err := cs.Send("overlapping input", "", nil, nil); err == nil {
+		t.Fatal("accepted a new turn during capacity backoff")
+	}
+	if err := cs.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if n := readCountFile(t, countFile); n != 1 {
+		t.Fatalf("expected only the rejected attempt after closing; invocations = %d", n)
+	}
+}
+
 // Non-capacity turn failures keep the pre-fix behavior: immediate EventError,
 // zero retries.
 func TestTurnFailed_NonCapacityError_NoRetry(t *testing.T) {
@@ -1456,17 +1499,22 @@ func TestTurnFailed_NonCapacityError_NoRetry(t *testing.T) {
 		t.Fatalf("Send: %v", err)
 	}
 
-	select {
-	case evt := <-cs.Events():
-		if evt.Type != core.EventError {
-			t.Fatalf("event type = %v, want error", evt.Type)
+	timeout := time.After(5 * time.Second)
+	for {
+		select {
+		case evt := <-cs.Events():
+			if evt.Type == core.EventText && evt.Content == "" && evt.SessionID == "thread-err" {
+				continue
+			}
+			if evt.Type != core.EventError || !strings.Contains(evt.Error.Error(), "model exploded") {
+				t.Fatalf("unexpected failure event: %#v", evt)
+			}
+		case <-timeout:
+			t.Fatal("timed out waiting for error event")
 		}
-		if !strings.Contains(evt.Error.Error(), "model exploded") {
-			t.Fatalf("unexpected error text: %v", evt.Error)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for error event")
+		break
 	}
+
 	time.Sleep(100 * time.Millisecond)
 	if n := readCountFile(t, countFile); n != 1 {
 		t.Fatalf("codex invocations = %d, want 1 (no retry for non-capacity errors)", n)

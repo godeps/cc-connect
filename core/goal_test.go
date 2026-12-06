@@ -174,8 +174,14 @@ func (s *goalTestSession) Send(prompt string, _ string, _ []ImageAttachment, _ [
 	a := s.agent
 	a.mu.Lock()
 	a.sent = append(a.sent, prompt)
-	if strings.HasPrefix(prompt, "/goal ") && prompt != "/goal status" {
-		a.status = "active"
+	switch prompt {
+	case "/goal clear":
+		a.status = ""
+	case "/goal status", "/goal show", "/goal help":
+	default:
+		if strings.HasPrefix(prompt, "/goal ") {
+			a.status = "active"
+		}
 	}
 	err := a.sendErr
 	a.sendErr = nil
@@ -376,6 +382,29 @@ func TestGoalCapablePlainChatRecoversWhenCancelFails(t *testing.T) {
 	starts, resumes, _, _ := a.calls()
 	if !slices.Equal(starts, []string{"", testGoalIdentity.ThreadID}) || len(resumes) != 0 {
 		t.Fatalf("plain chat did not reuse the thread normally: starts=%v managed=%v", starts, resumes)
+	}
+}
+
+func TestGoalCapablePlainChatDrainsQueueAfterDisconnect(t *testing.T) {
+	a := &goalTestAgent{}
+	p := newGoalTestPlatform()
+	e, _ := newTestGoalEngine(t, a, p, "")
+	receiveGoalTestMessage(e, p, "before", "ordinary chat")
+	waitGoalReply(t, p, "answer to ordinary chat", "before")
+
+	as := a.live()
+	as.busy.Store(true)
+	receiveGoalTestMessage(e, p, "queued", "continue ordinary chat")
+	waitGoalReply(t, p, e.i18n.T(MsgMessageQueued), "queued")
+	if err := as.Close(); err != nil {
+		t.Fatal(err)
+	}
+	waitGoalReply(t, p, "answer to continue ordinary chat", "queued")
+
+	starts, resumes, inputs, _ := a.calls()
+	if !slices.Equal(starts, []string{"", testGoalIdentity.ThreadID}) || len(resumes) != 0 ||
+		!slices.Equal(inputs, []string{"ordinary chat", "continue ordinary chat"}) {
+		t.Fatalf("unexpected starts, exact resumes, or input: %v, %v, %v", starts, resumes, inputs)
 	}
 }
 

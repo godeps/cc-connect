@@ -59,6 +59,50 @@ func TestAppServerGoalAndSuccessorSurviveOldTurnEvents(t *testing.T) {
 	}
 }
 
+func TestAppServerGoalEarlyForegroundResultWithFullEventChannel(t *testing.T) {
+	s, stdin := newSendTestSession(t, "")
+	s.events = make(chan core.Event, 1)
+	s.applyGoal(nil, nil) // the server supports goals
+	s.events <- core.Event{Type: core.EventGoalStatus, Content: "queued"}
+	r, w := io.Pipe()
+	t.Cleanup(func() {
+		_ = w.Close()
+		_ = r.Close()
+		_ = s.Close()
+	})
+	s.wg.Add(1)
+	go s.readLoop(r)
+
+	done := make(chan error, 1)
+	go func() { done <- s.Send("foreground input", "", nil, nil) }()
+	req := waitForClientRequest(t, stdin)
+	_, err := fmt.Fprintf(w, `{"method":"turn/started","params":{"threadId":"thread-1","turn":{"id":"one"}}}
+{"method":"item/completed","params":{"threadId":"thread-1","turnId":"one","item":{"type":"agentMessage","text":"answer"}}}
+{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"one","status":"completed"}}}
+{"id":%v,"result":{"turn":{"id":"one"}}}
+`, req.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("turn/start blocked while foreground events awaited a subscriber")
+	}
+	if got := waitForEvent(t, s.Events()); got.Content != "queued" {
+		t.Fatalf("first event = %#v", got)
+	}
+	if got := waitForEvent(t, s.Events()); got.Type != core.EventText || got.Content != "answer" || got.Autonomous {
+		t.Fatalf("answer = %#v", got)
+	}
+	if got := waitForEvent(t, s.Events()); got.Type != core.EventResult || !got.Done || got.Autonomous || s.HasActiveTurn() {
+		t.Fatalf("result = %#v, active = %v", got, s.HasActiveTurn())
+	}
+}
+
 // Run on a transport upgrade against the executable shipped to the bridge.
 // Only the inference endpoint is simulated. Codex persists and schedules real
 // goal turns in a fresh home and communicates with the adapter over stdio.

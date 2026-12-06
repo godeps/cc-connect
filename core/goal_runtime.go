@@ -2,7 +2,6 @@ package core
 
 import (
 	"errors"
-	"fmt"
 	"log/slog"
 	"sort"
 	"strings"
@@ -137,6 +136,7 @@ func (e *Engine) readGoalEvents(g *goalRuntime, events <-chan Event) {
 					continue
 				case <-fg.done:
 					// The foreground turn finished before taking this event.
+					continue
 				case <-stop:
 					return
 				case <-e.ctx.Done():
@@ -282,7 +282,7 @@ func (e *Engine) kickGoalQueue(g *goalRuntime) {
 	state.mu.Lock()
 	ready := !state.stopped && !g.pausing && !g.background &&
 		state.agentSession != nil && state.agentSession.Alive() &&
-		!g.session.HasActiveTurn() && len(state.pendingMessages) > 0
+		!g.session.HasActiveTurn() && (len(state.pendingMessages) > 0 || state.restartAfterTurn)
 	var lockGen uint64
 	var locked bool
 	if ready {
@@ -299,8 +299,18 @@ func (e *Engine) drainGoalQueue(state *interactiveState, lockGen uint64) {
 	g := state.goal
 	for {
 		state.mu.Lock()
-		if e.ctx.Err() != nil || state.stopped || g.pausing || g.background ||
-			state.agentSession == nil || !state.agentSession.Alive() || g.session.HasActiveTurn() {
+		if e.ctx.Err() != nil || state.stopped || g.pausing {
+			g.bridge.Unlock(lockGen)
+			state.mu.Unlock()
+			return
+		}
+		if state.agentSession == nil && len(state.pendingMessages) > 0 && !e.hasRecoveringGoal(g.key, g.bridge) {
+			agent, workspaceDir := state.agent, state.workspaceDir
+			state.mu.Unlock()
+			e.drainOrphanedQueue(g.bridge, g.sessions, g.key, agent, workspaceDir, lockGen, state)
+			return
+		}
+		if state.agentSession == nil || !state.agentSession.Alive() || g.background || g.session.HasActiveTurn() {
 			g.bridge.Unlock(lockGen)
 			state.mu.Unlock()
 			return
@@ -314,6 +324,15 @@ func (e *Engine) drainGoalQueue(state *interactiveState, lockGen uint64) {
 			state.pendingMessages = state.pendingMessages[1:]
 		}
 		if len(state.pendingMessages) == 0 {
+			if state.restartAfterTurn {
+				state.restartAfterTurn = false
+				state.mu.Unlock()
+				slog.Info("applying model switch deferred until turn completion", "session", g.key)
+				e.cleanupInteractiveStateForRestart(g.key, state)
+				e.scheduleGoalRecovery(g.key)
+				e.drainOrphanedQueue(g.bridge, g.sessions, g.key, state.agent, g.record.Workspace, lockGen)
+				return
+			}
 			g.bridge.Unlock(lockGen)
 			state.mu.Unlock()
 			e.scheduleAgentSessionIdleClose(g.key, state)
@@ -364,8 +383,11 @@ func (e *Engine) runGoalInput(g *goalRuntime, fg *goalForeground, lockGen uint64
 	input := fg.input
 	e.i18n.DetectAndSet(input.content)
 	prompt := input.content
+	agentType := g.state.agent.Name()
+	var bootstrapHistory bool
 	if fg.action == "" {
 		prompt = e.buildSenderPrompt(prompt, input.userID, input.userName, input.msgPlatform, input.msgSessionKey, input.channelKey)
+		prompt, bootstrapHistory = e.historyBootstrapPrompt(g.bridge, agentType, prompt)
 	} else if args := strings.TrimSpace(strings.TrimPrefix(prompt, "/goal")); args != "" {
 		prompt = "/goal " + args
 	}
@@ -399,7 +421,12 @@ func (e *Engine) runGoalInput(g *goalRuntime, fg *goalForeground, lockGen uint64
 				defer switcher.SetLiveMode(mode)
 			}
 		}
-		sendDone <- as.Send(prompt, input.messageID, input.images, input.files)
+		err := as.Send(prompt, input.messageID, input.images, input.files)
+		if err == nil && bootstrapHistory {
+			g.bridge.MarkHistoryBootstrapped(agentType)
+			g.sessions.Save()
+		}
+		sendDone <- err
 	}()
 	e.processInteractiveEvents(g.state, g.bridge, g.sessions, g.key, input.messageID, time.Now(), stopTyping, sendDone, input.replyCtx, lockGen, fg)
 }
@@ -434,19 +461,30 @@ func (e *Engine) goalDisconnected(g *goalRuntime) bool {
 	e.interactiveMu.Lock()
 	state.mu.Lock()
 	owned := e.interactiveStates[g.key] == state && !state.stopped && state.agentSession == as
+	var lockGen uint64
+	var drain bool
+	recoverable := false
 	if owned {
 		state.agentSession = nil
+		recoverable = e.hasRecoveringGoal(g.key, g.bridge)
+		if !recoverable && !g.pausing && len(state.pendingMessages) > 0 {
+			lockGen, drain = g.bridge.TryLock()
+		}
 	}
 	state.mu.Unlock()
 	e.interactiveMu.Unlock()
 	if !owned {
 		return false
 	}
-	record, recoverable := e.goals.lookup(g.key)
-	if recoverable && !record.Paused {
+	if recoverable {
 		e.scheduleGoalRecovery(g.key)
-	} else {
-		e.notifyDroppedQueuedMessages(state, fmt.Errorf("agent session ended"))
+	} else if drain {
+		go e.drainOrphanedQueue(g.bridge, g.sessions, g.key, state.agent, g.record.Workspace, lockGen, state)
 	}
 	return true
+}
+
+func (e *Engine) hasRecoveringGoal(key string, session *Session) bool {
+	record, ok := e.goals.lookup(key)
+	return ok && record.BridgeSession == session.ID && !record.Paused
 }

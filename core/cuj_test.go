@@ -1756,6 +1756,29 @@ func TestCUJ_C5_StopKeepsSameSession(t *testing.T) {
 		stop()
 	})
 
+	t.Run("ClearGoalBeforeRestart", func(t *testing.T) {
+		a := &goalTestAgent{}
+		p := newGoalTestPlatform()
+		path := filepath.Join(t.TempDir(), "sessions.json")
+		e, stop := newTestGoalEngine(t, a, p, path)
+		receiveGoalTestMessage(e, p, "create", "/goal track changes")
+		waitGoalReply(t, p, "answer to /goal track changes", "create")
+		receiveGoalTestMessage(e, p, "clear", "/goal clear")
+		waitGoalReply(t, p, "answer to /goal clear", "clear")
+		stop()
+
+		p = newGoalTestPlatform()
+		e, _ = newTestGoalEngine(t, a, p, path)
+		receiveGoalTestMessage(e, p, "status", "/goal status")
+		waitGoalReply(t, p, "answer to /goal status", "status")
+		receiveGoalTestMessage(e, p, "after", "continue ordinary chat")
+		waitGoalReply(t, p, "answer to continue ordinary chat", "after")
+		starts, resumes, _, _ := a.calls()
+		if len(resumes) != 0 || len(starts) != 2 || starts[1] != testGoalIdentity.ThreadID {
+			t.Fatalf("cleared goal should only resume as ordinary chat: starts=%v exact resumes=%v", starts, resumes)
+		}
+	})
+
 }
 
 // CUJ-C6 · /mode switches permission mode; verified via i18n reply text.

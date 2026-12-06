@@ -441,6 +441,12 @@ func TestAppServerSession_ResumeDoesNotRequestExtendedHistory(t *testing.T) {
 		),
 	})
 
+	goalRequest := waitForClientRequest(t, stdin, 1)
+	if goalRequest.Method != "thread/goal/get" || goalRequest.Params["threadId"] != "thread-existing" {
+		t.Fatalf("goal refresh request = %#v", goalRequest)
+	}
+	s.handleResponse(rpcResponseEnvelope{ID: goalRequest.ID, Error: &rpcError{Code: -32601, Message: "method not found"}})
+
 	select {
 	case err := <-done:
 		if err != nil {
@@ -1070,48 +1076,32 @@ func TestAppServerSession_TerminalSurvivesFullQueue(t *testing.T) {
 			}
 			done := make(chan struct{})
 			go func() { s.emit(terminal); close(done) }()
-			select {
-			case <-done:
-				t.Fatal("terminal delivery returned while the queue was full")
-			case <-time.After(20 * time.Millisecond):
-			}
+			// Terminal delivery must be queued without blocking the RPC reader.
+			awaitTransportTest(t, done)
 			for i := 0; i < cap(s.events); i++ {
 				if event := <-s.events; event.Type != core.EventThinking || event.Content != "queued" {
 					t.Fatalf("queued event %d was displaced: %#v", i, event)
 				}
 			}
-			awaitTransportTest(t, done)
-			select {
-			case event := <-s.events:
-				if event.Type != terminal.Type || event.Done != terminal.Done || event.Error != terminal.Error {
-					t.Fatalf("terminal = %#v, want %#v", event, terminal)
-				}
-			default:
-				t.Fatal("full queue dropped the terminal event")
+			event := waitForEvent(t, s.events)
+			if event.Type != terminal.Type || event.Done != terminal.Done || event.Error != terminal.Error {
+				t.Fatalf("terminal = %#v, want %#v", event, terminal)
 			}
 		})
 	}
 }
 
-func TestAppServerSession_CloseUnblocksTerminalDelivery(t *testing.T) {
+func TestAppServerSession_CloseUnblocksEventPump(t *testing.T) {
 	s := newTransportTestSession(t)
 	for i := 0; i < cap(s.events); i++ {
 		s.events <- core.Event{Type: core.EventThinking}
 	}
-	done := make(chan struct{})
-	s.wg.Add(1)
-	go func() { defer s.wg.Done(); s.emitError(io.EOF); close(done) }()
-	select {
-	case <-done:
-		t.Fatal("terminal delivery returned before cancellation or queue space")
-	case <-time.After(20 * time.Millisecond):
-	}
+	s.deliver(appServerErrorEvent(io.EOF))
 	closed := make(chan struct{})
 	go func() { _ = s.Close(); close(closed) }()
-	awaitTransportTest(t, done)
 	awaitTransportTest(t, closed)
 	// A publisher outside readLoop may race with or follow Close.
-	s.emitError(io.EOF)
+	s.deliver(appServerErrorEvent(io.EOF))
 }
 
 type transportTestWriter func([]byte) (int, error)
@@ -1189,13 +1179,8 @@ func TestAppServerSession_EOFReleasesRPCBeforeTerminalBackpressure(t *testing.T)
 		<-s.events
 	}
 	awaitTransportTest(t, done)
-	select {
-	case event := <-s.events:
-		if event.Type != core.EventError || !errors.Is(event.Error, io.EOF) {
-			t.Fatalf("EOF terminal = %#v", event)
-		}
-	default:
-		t.Fatal("EOF terminal was lost under backpressure")
+	if event := waitForEvent(t, s.events); event.Type != core.EventError || !errors.Is(event.Error, io.EOF) {
+		t.Fatalf("EOF terminal = %#v", event)
 	}
 }
 
@@ -1414,9 +1399,9 @@ func waitForEvent(t *testing.T, events <-chan core.Event) core.Event {
 	}
 }
 
-func waitForClientRequest(t *testing.T, w *lockedWriteCloser) clientRequestProbe {
+func waitForClientRequest(t *testing.T, w *lockedWriteCloser, skip ...int) clientRequestProbe {
 	t.Helper()
-	line := waitForWrittenJSONLine(t, w)
+	line := waitForWrittenJSONLine(t, w, skip...)
 	var request clientRequestProbe
 	if err := json.Unmarshal([]byte(line), &request); err != nil {
 		t.Fatalf("decode JSON-RPC request %q: %v", line, err)
@@ -1424,8 +1409,12 @@ func waitForClientRequest(t *testing.T, w *lockedWriteCloser) clientRequestProbe
 	return request
 }
 
-func waitForWrittenJSONLine(t *testing.T, w *lockedWriteCloser) string {
+func waitForWrittenJSONLine(t *testing.T, w *lockedWriteCloser, skip ...int) string {
 	t.Helper()
+	index := 0
+	if len(skip) != 0 {
+		index = skip[0]
+	}
 	deadline := time.After(time.Second)
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
@@ -1434,11 +1423,9 @@ func waitForWrittenJSONLine(t *testing.T, w *lockedWriteCloser) string {
 		case <-deadline:
 			t.Fatalf("timed out waiting for JSON response, buffer=%q", w.String())
 		case <-ticker.C:
-			for _, line := range strings.Split(w.String(), "\n") {
-				line = strings.TrimSpace(line)
-				if line != "" {
-					return line
-				}
+			lines := strings.FieldsFunc(w.String(), func(r rune) bool { return r == '\n' })
+			if len(lines) > index {
+				return strings.TrimSpace(lines[index])
 			}
 		}
 	}

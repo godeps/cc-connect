@@ -3771,9 +3771,14 @@ func (e *Engine) drainOrphanedQueue(session *Session, sessions *SessionManager, 
 		return
 	}
 	if state.goal != nil && state.goal.bridge == session {
-		unlocked = true
-		e.drainGoalQueue(state, lockGen)
-		return
+		state.mu.Lock()
+		attached := state.agentSession != nil
+		state.mu.Unlock()
+		if attached || e.hasRecoveringGoal(interactiveKey, session) {
+			unlocked = true
+			e.drainGoalQueue(state, lockGen)
+			return
+		}
 	}
 	state.mu.Lock()
 	hasAgentSession := state.agentSession != nil
