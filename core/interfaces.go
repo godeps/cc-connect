@@ -608,6 +608,38 @@ type AgentSessionCanceller interface {
 	CancelTurn() error
 }
 
+// AgentGoalSession exposes the backend's current goal and turn state to the engine.
+// These are cached, concurrent-safe queries. "active" means the backend may
+// start an autonomous turn even while HasActiveTurn is false.
+type AgentGoalSession interface {
+	AgentSession
+	AgentSessionCanceller
+	GoalStatus() string
+	HasActiveTurn() bool
+}
+
+// ErrAgentTurnBusy means Send did not submit the user input because an autonomous
+// turn won the race to start. An ambiguous Send failure must use a different error.
+var ErrAgentTurnBusy = errors.New("agent turn is busy")
+
+// GoalSessionIdentity identifies the exact thread and backend storage namespace.
+// Scope is a stable, opaque, non-secret fingerprint supplied by the adapter.
+type GoalSessionIdentity struct {
+	ThreadID string `json:"thread_id"`
+	Scope    string `json:"scope"`
+}
+
+// AgentGoalIdentityProvider describes the identity of a live goal-capable session.
+type AgentGoalIdentityProvider interface {
+	GoalSessionIdentity() GoalSessionIdentity
+}
+
+// AgentGoalResumer attaches to the exact saved identity without submitting user
+// input, changing the saved goal status, or falling back to a fresh thread.
+type AgentGoalResumer interface {
+	ResumeGoalSession(context.Context, GoalSessionIdentity) (AgentSession, error)
+}
+
 // CommandProvider is an optional interface for agents that expose custom slash
 // commands via local files (e.g. .claude/commands/*.md). The engine scans the
 // returned directories for *.md files and registers them as slash commands.

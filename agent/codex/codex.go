@@ -577,6 +577,17 @@ func (a *Agent) SetSessionEnv(env []string) {
 
 // StartSession starts or resumes a session using the configured backend and permissions.
 func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {
+	return a.startSession(ctx, sessionID, nil)
+}
+
+func (a *Agent) ResumeGoalSession(ctx context.Context, identity core.GoalSessionIdentity) (core.AgentSession, error) {
+	if identity.ThreadID == "" || identity.ThreadID == core.ContinueSession || identity.Scope == "" {
+		return nil, fmt.Errorf("invalid saved Codex goal identity")
+	}
+	return a.startSession(ctx, identity.ThreadID, &identity)
+}
+
+func (a *Agent) startSession(ctx context.Context, sessionID string, expected *core.GoalSessionIdentity) (core.AgentSession, error) {
 	a.mu.Lock()
 	mode := a.mode
 	model := a.model
@@ -608,6 +619,10 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	}
 	provName, provAPIKey, provWireAPI, provHeaders := a.activeProviderCodexConfig()
 	a.mu.Unlock()
+
+	if expected != nil && (backend != "app_server" || expected.Scope != goalScope(cliBin, cliExtraArgs, appServerURL, workDir, codexHome, extraEnv)) {
+		return nil, fmt.Errorf("saved Codex goal backend or workspace has changed")
+	}
 
 	if provName != "" {
 		if err := ensureCodexProviderConfig(codexHome, provName, baseURL, provWireAPI, provHeaders); err != nil {

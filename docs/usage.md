@@ -105,6 +105,10 @@ All agents support permission modes switchable at runtime via `/mode`.
 
 These sandbox selections apply when `permission_profile` is unset. With a named profile, its filesystem and network rules take precedence in every mode.
 
+### Native Codex goals
+
+With `backend = "app_server"` and a Codex CLI that supports thread goals, send `/goal <objective>` in the chat where you want Codex to keep working. Use `/goal status` to inspect the objective, `/goal pause` to pause it, `/goal resume` to continue, and `/goal clear` to remove it. The bridge records which chat owns the native thread. Keep the same session store, Codex home, workspace, and backend configuration across restarts so progress returns to that chat.
+
 ### Codex permission profiles
 
 With `backend = "app_server"`, set `permission_profile` to select a named profile from the Codex configuration used by that process:

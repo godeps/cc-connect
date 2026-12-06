@@ -201,6 +201,9 @@ const (
 	MsgToolResultFmtNoOutput     MsgKey = "tool_result_fmt_no_output"
 	MsgToolResultFmtOk           MsgKey = "tool_result_fmt_ok"
 	MsgToolResultFmtFailed       MsgKey = "tool_result_fmt_failed"
+	MsgGoalStopFailed            MsgKey = "goal_stop_failed"
+	MsgGoalDisconnected          MsgKey = "goal_disconnected"
+	MsgGoalResumeUnsafe          MsgKey = "goal_resume_unsafe"
 	MsgExecutionStopped          MsgKey = "execution_stopped"
 	MsgSessionCloseFailed        MsgKey = "session_close_failed"
 	MsgSessionResumeUnsafe       MsgKey = "session_resume_unsafe"
@@ -773,6 +776,27 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "failed",
 		LangJapanese:           "failed",
 		LangSpanish:            "fallido",
+	},
+	MsgGoalDisconnected: {
+		LangEnglish:            "The agent connection closed before it finished replying.",
+		LangChinese:            "代理连接在回复完成前已断开。",
+		LangTraditionalChinese: "代理連線在回覆完成前已中斷。",
+		LangJapanese:           "応答が完了する前にエージェントとの接続が切れました。",
+		LangSpanish:            "La conexión con el agente se cerró antes de que terminara de responder.",
+	},
+	MsgGoalStopFailed: {
+		LangEnglish:            "Could not confirm the goal was paused. %v",
+		LangChinese:            "无法确认目标已暂停。%v",
+		LangTraditionalChinese: "無法確認目標已暫停。%v",
+		LangJapanese:           "ゴールが一時停止したことを確認できませんでした。%v",
+		LangSpanish:            "No se pudo confirmar la pausa del objetivo. %v",
+	},
+	MsgGoalResumeUnsafe: {
+		LangEnglish:            "Could not resume the goal because the previous agent process may still be running.",
+		LangChinese:            "上一个智能体进程可能仍在运行，无法恢复目标。",
+		LangTraditionalChinese: "上一個代理程式可能仍在執行，無法恢復目標。",
+		LangJapanese:           "前のエージェントプロセスがまだ実行中の可能性があるため、ゴールを再開できませんでした。",
+		LangSpanish:            "No se pudo reanudar el objetivo porque el proceso anterior del agente podría seguir activo.",
 	},
 	MsgExecutionStopped: {
 		LangEnglish:            "⏹ Execution stopped.",

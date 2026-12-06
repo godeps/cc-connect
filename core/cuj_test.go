@@ -1696,6 +1696,66 @@ func TestCUJ_C5_StopKeepsSameSession(t *testing.T) {
 	if env.activeSession(key).ID != oldID {
 		t.Fatalf("/stop changed active session %s → %s; should stay on same session", oldID, env.activeSession(key).ID)
 	}
+
+	t.Run("StopGoalAndResumeExplicitly", func(t *testing.T) {
+		a := &goalTestAgent{}
+		p := newGoalTestPlatform()
+		path := filepath.Join(t.TempDir(), "sessions.json")
+		e, stop := newTestGoalEngine(t, a, p, path)
+
+		receiveGoalTestMessage(e, p, "create", "/goal track changes")
+		waitGoalReply(t, p, "answer to /goal track changes", "create")
+		a.live().busy.Store(true)
+		receiveGoalTestMessage(e, p, "queued", "discard this queued input")
+		waitGoalReply(t, p, e.i18n.T(MsgMessageQueued), "queued")
+		receiveGoalTestMessage(e, p, "stop", "/stop")
+		waitGoalReply(t, p, "session cancelled", "queued")
+		waitGoalReply(t, p, e.i18n.T(MsgExecutionStopped), "stop")
+		stop()
+
+		p = newGoalTestPlatform()
+		e, _ = newTestGoalEngine(t, a, p, path)
+		time.Sleep(2 * initialGoalRecoveryDelay)
+		_, resumes, _, pauses := a.calls()
+		if len(resumes) != 0 || pauses != 1 {
+			t.Fatalf("paused goal recovered across restart: attachments=%v pauses=%d", resumes, pauses)
+		}
+
+		receiveGoalTestMessage(e, p, "chat", "ordinary input")
+		waitGoalReply(t, p, "answer to ordinary input", "chat")
+		if got := a.live().GoalStatus(); got != "paused" {
+			t.Fatalf("ordinary input changed paused goal to %q", got)
+		}
+		receiveGoalTestMessage(e, p, "resume", "/goal resume")
+		waitGoalReply(t, p, "answer to /goal resume", "resume")
+		a.live().finishBackground("continued by backend")
+		waitGoalReply(t, p, "continued by backend", "resume")
+		_, resumes, inputs, _ := a.calls()
+		if len(resumes) != 1 || resumes[0] != testGoalIdentity || len(inputs) != 3 {
+			t.Fatalf("unexpected attachments or prompt submissions: %v %v", resumes, inputs)
+		}
+	})
+
+	t.Run("GoalPauseErrorVisible", func(t *testing.T) {
+		a := &goalTestAgent{pauseErr: errors.New("pause RPC rejected")}
+		p := newGoalTestPlatform()
+		e, stop := newTestGoalEngine(t, a, p, filepath.Join(t.TempDir(), "sessions.json"))
+		receiveGoalTestMessage(e, p, "create", "/goal track changes")
+		waitGoalReply(t, p, "answer to /goal track changes", "create")
+		receiveGoalTestMessage(e, p, "stop", "/stop")
+		waitGoalReply(t, p, "pause RPC rejected", "stop")
+		if p.saw(e.i18n.T(MsgExecutionStopped), "stop") {
+			t.Fatal("reported a successful stop after pause RPC failed")
+		}
+		receiveGoalTestMessage(e, p, "chat", "ordinary input")
+		waitGoalReply(t, p, "answer to ordinary input", "chat")
+		record, owned := e.goals.lookup(testGoalKey)
+		if !owned || !record.Paused || !record.PausePending {
+			t.Fatalf("unconfirmed pause intent was lost: %+v", record)
+		}
+		stop()
+	})
+
 }
 
 // CUJ-C6 · /mode switches permission mode; verified via i18n reply text.
@@ -2160,6 +2220,51 @@ func TestCUJ_G4_AgentCrashReturnsErrorAndRecovers(t *testing.T) {
 	if gotSessions == 0 {
 		t.Fatalf("after recovery, agent.StartSession was never called successfully (sessions=%d)", gotSessions)
 	}
+
+	t.Run("ManagedGoalReconnectsAndSurvivesRestart", func(t *testing.T) {
+		a := &goalTestAgent{failResumes: 1}
+		p := newGoalTestPlatform()
+		path := filepath.Join(t.TempDir(), "sessions.json")
+		e, stop := newTestGoalEngine(t, a, p, path)
+		receiveGoalTestMessage(e, p, "create", "/goal keep working")
+		waitGoalReply(t, p, "answer to /goal keep working", "create")
+		a.live().busy.Store(true)
+		receiveGoalTestMessage(e, p, "queued", "queued across failure")
+		waitGoalReply(t, p, e.i18n.T(MsgMessageQueued), "queued")
+		_ = a.live().Close()
+
+		// Repeated platform readiness signals can race transport recovery.
+		for range 5 {
+			e.OnPlatformUnavailable(p, errors.New("test platform offline"))
+			e.OnPlatformReady(p)
+		}
+		waitGoalReply(t, p, "answer to queued across failure", "queued")
+		a.live().finishBackground("goal progress after reconnect")
+		waitGoalReply(t, p, "goal progress after reconnect", "queued")
+		stop()
+
+		p = newGoalTestPlatform()
+		e, _ = newTestGoalEngine(t, a, p, path)
+		waitGoalTest(t, "exact recovery after restart", func() bool {
+			_, resumes, _, _ := a.calls()
+			return len(resumes) >= 3
+		})
+		a.live().finishBackground("goal progress after restart")
+		waitGoalReply(t, p, "goal progress after restart", "restored:"+testGoalKey)
+		receiveGoalTestMessage(e, p, "after", "after restart")
+		waitGoalReply(t, p, "answer to after restart", "after")
+
+		starts, resumes, inputs, _ := a.calls()
+		if len(starts) != 1 || len(resumes) != 3 || len(inputs) != 3 {
+			t.Fatalf("unexpected starts, exact resumes, or submitted input: %v %v %v", starts, resumes, inputs)
+		}
+		for _, resumed := range resumes {
+			if resumed != testGoalIdentity {
+				t.Fatalf("resumed the wrong goal: %+v", resumed)
+			}
+		}
+	})
+
 }
 
 // CUJ-G5 · Tool call failure: agent emits EventError mid-turn (e.g. bash

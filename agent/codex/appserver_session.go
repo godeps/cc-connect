@@ -96,7 +96,10 @@ type itemNotification struct {
 }
 
 type errorNotification struct {
-	Message string `json:"message"`
+	ThreadID  string `json:"threadId"`
+	TurnID    string `json:"turnId"`
+	WillRetry bool   `json:"willRetry"`
+	Message   string `json:"message"`
 }
 
 type appServerRateLimitsResponse struct {
@@ -178,8 +181,17 @@ type appServerSession struct {
 	workspaceLookupBusy   atomic.Bool
 
 	events       chan core.Event
-	eventsMu     sync.RWMutex // publishers share the lock; Close owns channel closure
+	eventMu      sync.Mutex
 	eventsClosed bool
+	eventQueue   []core.Event
+	pumpDone     chan struct{}
+	threadLock   *os.File // guarded by eventMu after connect
+	lockHome     string
+	scope        string
+
+	turnMu        sync.Mutex // serializes sends, interrupts, and capacity replays
+	startRequest  atomic.Int64
+	deferredTurns []rpcNotificationEnvelope // owned by the protocol reader
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -200,15 +212,22 @@ type appServerSession struct {
 	threadID atomic.Value
 	alive    atomic.Bool
 
-	closeOnce sync.Once
-	wg        sync.WaitGroup
-	readDone  chan struct{} // drain stdout before cmd.Wait closes its pipe
+	abortOnce     sync.Once
+	closeOnce     sync.Once
+	wg            sync.WaitGroup
+	readDone      chan struct{} // drain stdout before cmd.Wait closes its pipe
+	transportDone chan struct{} // closed after the process and pipe readers exit
 
 	stateMu      sync.Mutex
 	pendingMsgs  []string
 	currentTurn  string
-	turnRevision uint64 // terminal notifications can precede the turn/start response
+	userTurn     string
+	turnDone     chan struct{}
+	retiredTurns map[string]struct{}
 	preambleSent bool
+	goalStatus   string
+	goalVersion  uint64
+	retry        *appCapacityRetry
 
 	runtimeMu sync.RWMutex
 	usage     *core.UsageReport
@@ -259,10 +278,20 @@ func newAppServerSession(ctx context.Context, cliBin string, cliExtraArgs []stri
 		pending:                 make(map[int64]chan rpcResponseEnvelope),
 		pendingApprovals:        make(map[string]chan core.PermissionResult),
 		preambleSent:            resumeID != "" && resumeID != core.ContinueSession,
+		scope:                   goalScope(cliBin, cliExtraArgs, url, workDir, codexHome, extraEnv),
+		lockHome:                goalHome(codexHome, extraEnv),
 	}
 	s.alive.Store(true)
+	if resumeID != "" && resumeID != core.ContinueSession {
+		s.threadID.Store(resumeID)
+		if err := s.acquireThreadLock(resumeID); err != nil {
+			cancel()
+			return nil, err
+		}
+	}
 
 	if err := s.connect(); err != nil {
+		s.releaseThreadLock()
 		cancel()
 		return nil, err
 	}
@@ -327,7 +356,8 @@ func (s *appServerSession) connect() error {
 	}
 	args = append(append([]string(nil), s.cliExtraArgs...), args...)
 	cmd := exec.CommandContext(s.ctx, bin, args...)
-	prepareAppServerCmd(cmd)
+	prepareCmdForKill(cmd)
+	cmd.Cancel = func() error { return forceKillCmd(cmd) }
 	cmd.Dir = s.workDir
 	env := append([]string(nil), s.extraEnv...)
 	if s.codexHome != "" {
@@ -360,11 +390,20 @@ func (s *appServerSession) connect() error {
 
 	slog.Info("codex app-server session started", "transport", "stdio", "pid", cmd.Process.Pid, "work_dir", s.workDir)
 
+	s.transportDone = make(chan struct{})
 	s.wg.Add(3)
 	s.readDone = make(chan struct{})
 	go s.readLoop(stdout)
 	go s.stderrLoop(stderr)
 	go s.waitLoop()
+	go func() {
+		s.wg.Wait()
+		s.eventMu.Lock()
+		s.releaseThreadLock()
+		s.eventMu.Unlock()
+		close(s.transportDone)
+		s.closeEvents()
+	}()
 	return nil
 }
 
@@ -412,14 +451,17 @@ func (s *appServerSession) ensureThread(resumeID string) error {
 		if err := s.request("thread/resume", params, &resp); err != nil {
 			return err
 		}
-		if resp.Thread.ID == "" {
-			return fmt.Errorf("codex app-server resume returned empty thread id")
+		if resp.Thread.ID != resumeID {
+			return fmt.Errorf("codex app-server resumed a different thread")
 		}
 		if err := s.validatePermissionProfile(resp.ActivePermissionProfile); err != nil {
 			return err
 		}
 		s.applyThreadRuntimeState(resp.Cwd, resp.Model, resp.ReasoningEffort)
 		s.threadID.Store(resp.Thread.ID)
+		if err := s.refreshGoal(); err != nil {
+			return fmt.Errorf("read goal of resumed Codex thread: %w", err)
+		}
 		slog.Info("codex app-server thread resumed", "thread_id", resp.Thread.ID)
 		return nil
 	}
@@ -440,6 +482,12 @@ func (s *appServerSession) ensureThread(resumeID string) error {
 	}
 	s.applyThreadRuntimeState(resp.Cwd, resp.Model, resp.ReasoningEffort)
 	s.threadID.Store(resp.Thread.ID)
+	if err := s.acquireThreadLock(resp.Thread.ID); err != nil {
+		return err
+	}
+	if err := s.refreshGoal(); err != nil {
+		return fmt.Errorf("read new Codex thread goal: %w", err)
+	}
 	slog.Info("codex app-server thread started", "thread_id", resp.Thread.ID)
 	return nil
 }
@@ -554,6 +602,14 @@ func (s *appServerSession) Send(prompt string, messageID string, images []core.I
 		return fmt.Errorf("session is closed")
 	}
 
+	s.turnMu.Lock()
+	defer s.turnMu.Unlock()
+
+	if len(files) == 0 && len(images) == 0 {
+		if handled, err := s.sendGoalControl(prompt); handled {
+			return err
+		}
+	}
 	if len(files) > 0 {
 		filePaths := core.SaveFilesToDisk(s.workDir, messageID, files)
 		prompt = core.AppendFileRefs(prompt, filePaths)
@@ -565,8 +621,11 @@ func (s *appServerSession) Send(prompt string, messageID string, images []core.I
 	}
 
 	s.stateMu.Lock()
-	turnRevision := s.turnRevision
 	activeTurn := s.currentTurn
+	if s.isAutonomousLocked() || (s.retry != nil && s.retry.wait != nil) {
+		s.stateMu.Unlock()
+		return core.ErrAgentTurnBusy
+	}
 	if activeTurn == "" && !s.preambleSent {
 		prompt = prependCodexPromptPreamble(prompt, s.promptPreamble)
 		s.preambleSent = true
@@ -594,10 +653,10 @@ func (s *appServerSession) Send(prompt string, messageID string, images []core.I
 	if activeTurn != "" {
 		return s.steerTurn(threadID, activeTurn, input)
 	}
-	return s.startTurn(threadID, input, turnRevision)
+	return s.startTurn(threadID, input)
 }
 
-func (s *appServerSession) startTurn(threadID string, input []map[string]any, turnRevision uint64) error {
+func (s *appServerSession) startTurn(threadID string, input []map[string]any) error {
 	params := map[string]any{
 		"threadId": threadID,
 		"input":    input,
@@ -612,28 +671,39 @@ func (s *appServerSession) startTurn(threadID string, input []map[string]any, tu
 		params["approvalPolicy"] = approval
 	}
 
-	var resp turnStartResponse
-	if err := s.request("turn/start", params, &resp); err != nil {
+	s.stateMu.Lock()
+	if s.currentTurn != "" {
+		s.stateMu.Unlock()
+		return core.ErrAgentTurnBusy
+	}
+	r := &appCapacityRetry{params: params}
+	s.retry = r
+	s.stateMu.Unlock()
+	if err := s.requestTurnStart(r); err != nil {
+		s.stateMu.Lock()
+		if s.retry == r {
+			s.retry = nil
+		}
+		s.stateMu.Unlock()
 		return fmt.Errorf("codex app-server turn/start: %w", err)
 	}
-	if resp.Turn.ID == "" {
-		return fmt.Errorf("codex app-server turn/start returned empty turn id")
-	}
+	return nil
+}
 
-	s.stateMu.Lock()
-	if s.turnRevision != turnRevision {
-		// A notification already finished this turn while its response waited.
-		s.stateMu.Unlock()
-		return nil
+func (s *appServerSession) requestTurnStart(r *appCapacityRetry) error {
+	var resp turnStartResponse
+	if err := s.request("turn/start", r.params, &resp); err != nil {
+		return err
 	}
-	if !s.alive.Load() {
-		s.stateMu.Unlock()
+	if resp.Turn.ID == "" {
+		s.abortTransport()
+		return errors.New("Codex turn/start returned empty turn id")
+	}
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if _, finished := s.retiredTurns[resp.Turn.ID]; !finished && !s.alive.Load() {
 		return fmt.Errorf("codex app-server connection closed during turn/start: %w", io.EOF)
 	}
-	s.currentTurn = resp.Turn.ID
-	s.pendingMsgs = s.pendingMsgs[:0]
-	s.stateMu.Unlock()
-
 	return nil
 }
 
@@ -651,8 +721,7 @@ func (s *appServerSession) steerTurn(threadID, expectedTurnID string, input []ma
 			// A turn can finish before its delayed turn/start response is
 			// installed. Do not strand every later message on a stale ID;
 			// the next user message gets a normal turn/start instead.
-			s.currentTurn = ""
-			s.turnRevision++
+			s.retireTurnLocked()
 		}
 		s.stateMu.Unlock()
 		return fmt.Errorf("codex app-server turn/steer: %w", err)
@@ -1119,37 +1188,31 @@ func (s *appServerSession) Alive() bool {
 }
 
 func (s *appServerSession) Close() error {
-	s.alive.Store(false)
-	s.cancel()
-
-	s.procMu.Lock()
-	if s.stdin != nil {
-		_ = s.stdin.Close()
-		s.stdin = nil
-	}
-	if s.cmd != nil && s.cmd.Process != nil {
-		_ = s.cmd.Process.Kill()
-	}
-	s.procMu.Unlock()
-
-	done := make(chan struct{})
-	go func() {
+	s.abortTransport()
+	if s.transportDone == nil {
 		s.wg.Wait()
-		close(done)
-	}()
-
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
+	} else {
+		select {
+		case <-s.transportDone:
+		case <-time.After(2 * time.Second):
+			return nil // the transport owns the thread lock until teardown finishes
+		}
 	}
+	s.closeEvents()
+	return nil
+}
 
+func (s *appServerSession) closeEvents() {
 	s.closeOnce.Do(func() {
-		s.eventsMu.Lock()
-		defer s.eventsMu.Unlock()
+		s.eventMu.Lock()
 		s.eventsClosed = true
+		pump := s.pumpDone
+		s.eventMu.Unlock()
+		if pump != nil {
+			<-pump
+		}
 		close(s.events)
 	})
-	return nil
 }
 
 func (s *appServerSession) readLoop(r io.Reader) {
@@ -1195,7 +1258,11 @@ func (s *appServerSession) readLoop(r io.Reader) {
 				slog.Debug("codex app-server: bad notification envelope", "error", err)
 				return nil
 			}
-			s.handleNotification(notif.Method, notif.Params)
+			if s.startRequest.Load() != 0 && (strings.HasPrefix(notif.Method, "turn/") || strings.HasPrefix(notif.Method, "item/") || notif.Method == "error" || notif.Method == "thread/tokenUsage/updated") {
+				s.deferredTurns = append(s.deferredTurns, notif)
+			} else {
+				s.handleNotification(notif.Method, notif.Params)
+			}
 		}
 		return nil
 	})
@@ -1204,6 +1271,7 @@ func (s *appServerSession) readLoop(r io.Reader) {
 		err = io.EOF
 	}
 	s.finishTransport(fmt.Errorf("codex app-server connection closed: %w", err))
+	s.stopProcess()
 }
 
 func (s *appServerSession) stderrLoop(r io.Reader) {
@@ -1259,17 +1327,19 @@ func (s *appServerSession) waitLoop() {
 func (s *appServerSession) finishTransport(err error) {
 	s.stateMu.Lock()
 	s.alive.Store(false)
-	active := s.currentTurn != ""
-	if active {
-		s.currentTurn = ""
-		s.pendingMsgs = s.pendingMsgs[:0]
-		s.turnRevision++
-	}
+	active := s.currentTurn != "" || (s.retry != nil && s.retry.wait != nil)
+	auto := s.isAutonomousLocked()
+	s.setTurnLocked("")
+	s.userTurn = ""
+	s.pendingMsgs = nil
+	s.clearRetryLocked()
 	s.stateMu.Unlock()
 	s.rejectPending(err)
 	s.rejectPendingApprovals(err)
 	if active {
-		s.emitError(err)
+		event := appServerErrorEvent(err)
+		event.Autonomous = auto
+		s.deliver(event)
 	}
 }
 
@@ -1277,6 +1347,11 @@ func (s *appServerSession) handleResponse(resp rpcResponseEnvelope) {
 	id, ok := rpcIDToInt64(resp.ID)
 	if !ok {
 		return
+	}
+
+	if id != 0 && s.startRequest.Load() == id {
+		s.handleTurnStartResponse(resp)
+		s.startRequest.CompareAndSwap(id, 0)
 	}
 
 	s.pendingMu.Lock()
@@ -1294,55 +1369,70 @@ func (s *appServerSession) handleResponse(resp rpcResponseEnvelope) {
 	}
 }
 
+// Classify early notifications on the reader before unblocking Send. Some
+// servers deliver all of a fast turn's events before its turn/start response.
+func (s *appServerSession) handleTurnStartResponse(resp rpcResponseEnvelope) {
+	var started turnStartResponse
+	if resp.Error == nil && json.Unmarshal(resp.Result, &started) == nil && started.Turn.ID != "" {
+		s.stateMu.Lock()
+		s.userTurn = started.Turn.ID
+		s.stateMu.Unlock()
+	}
+	for _, n := range s.deferredTurns {
+		s.handleNotification(n.Method, n.Params)
+	}
+	s.deferredTurns = nil
+	if started.Turn.ID != "" {
+		s.stateMu.Lock()
+		stillStarting := s.userTurn == started.Turn.ID && s.currentTurn == ""
+		s.stateMu.Unlock()
+		if stillStarting {
+			s.beginObservedTurn(started.Turn.ID)
+		}
+	}
+}
+
+func (s *appServerSession) beginObservedTurn(id string) {
+	s.stateMu.Lock()
+	_, retired := s.retiredTurns[id]
+	if id == "" || retired || s.currentTurn != "" {
+		s.stateMu.Unlock()
+		return
+	}
+	s.setTurnLocked(id)
+	s.pendingMsgs = nil
+	s.stateMu.Unlock()
+	s.storeContextUsage(nil)
+}
+
 func (s *appServerSession) handleNotification(method string, paramsRaw json.RawMessage) {
 	switch method {
+	case "thread/goal/updated", "thread/goal/cleared":
+		s.handleGoalNotification(method, paramsRaw)
 	case "turn/started":
 		var notif turnNotification
 		if err := json.Unmarshal(paramsRaw, &notif); err == nil && s.acceptsThreadNotification(method, notif.ThreadID) {
-			s.stateMu.Lock()
-			s.currentTurn = notif.Turn.ID
-			s.pendingMsgs = s.pendingMsgs[:0]
-			s.stateMu.Unlock()
-			s.storeContextUsage(nil)
+			s.beginObservedTurn(notif.Turn.ID)
 		}
 
 	case "item/started":
 		var notif itemNotification
-		if err := json.Unmarshal(paramsRaw, &notif); err == nil && s.acceptsTurnNotification(method, notif.ThreadID, notif.TurnID) {
+		if err := json.Unmarshal(paramsRaw, &notif); err == nil && s.acceptsTurnEvent(method, notif.ThreadID, notif.TurnID) {
+			s.observeItem(notif.TurnID, notif.Item)
 			s.handleItemStarted(notif.Item)
 		}
 
 	case "item/completed":
 		var notif itemNotification
-		if err := json.Unmarshal(paramsRaw, &notif); err == nil && s.acceptsTurnNotification(method, notif.ThreadID, notif.TurnID) {
+		if err := json.Unmarshal(paramsRaw, &notif); err == nil && s.acceptsTurnEvent(method, notif.ThreadID, notif.TurnID) {
+			s.observeItem(notif.TurnID, notif.Item)
 			s.handleItemCompleted(notif.Item)
 		}
 
 	case "turn/completed":
 		var notif turnNotification
-		if err := json.Unmarshal(paramsRaw, &notif); err == nil && s.acceptsTurnNotification(method, notif.ThreadID, notif.Turn.ID) {
-			if strings.EqualFold(strings.TrimSpace(notif.Turn.Status), "failed") || notif.Turn.Error != nil {
-				errMsg := ""
-				if notif.Turn.Error != nil {
-					errMsg = strings.TrimSpace(notif.Turn.Error.Message)
-				}
-				if errMsg == "" {
-					errMsg = "turn failed (no details)"
-				}
-				// TurnError.codexErrorInfo is the app-server v2 typed error;
-				// usageLimitExceeded is a unit variant, so it decodes as a string.
-				if notif.Turn.Error != nil {
-					var code string
-					_ = json.Unmarshal(notif.Turn.Error.CodexErrorInfo, &code)
-					if code == "usageLimitExceeded" {
-						s.failTurn(quotaError{})
-						break
-					}
-				}
-				s.failTurn(fmt.Errorf("%s", errMsg))
-			} else {
-				s.completeTurn()
-			}
+		if err := json.Unmarshal(paramsRaw, &notif); err == nil && s.acceptsTurnEvent(method, notif.ThreadID, notif.Turn.ID) {
+			s.handleTurnCompleted(notif)
 		}
 
 	case "thread/status/changed":
@@ -1366,13 +1456,56 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 
 	case "error":
 		var notif errorNotification
-		if err := json.Unmarshal(paramsRaw, &notif); err == nil && strings.TrimSpace(notif.Message) != "" {
-			err := fmt.Errorf("%s", notif.Message)
-			if !s.failTurn(err) {
-				s.emitError(err) // retain connection errors outside an active turn
+		if err := json.Unmarshal(paramsRaw, &notif); err == nil && notif.TurnID == "" && !notif.WillRetry &&
+			s.acceptsThreadNotification(method, notif.ThreadID) && strings.TrimSpace(notif.Message) != "" {
+			err := errors.New(notif.Message)
+			if !s.finishTurn("", err) {
+				s.deliver(appServerErrorEvent(err)) // connection error outside an active turn
 			}
 		}
 	}
+}
+
+func (s *appServerSession) handleTurnCompleted(notif turnNotification) {
+	id := notif.Turn.ID
+	if !strings.EqualFold(strings.TrimSpace(notif.Turn.Status), "failed") && notif.Turn.Error == nil {
+		s.finishTurn(id, nil)
+		return
+	}
+	message := "turn failed (no details)"
+	if turnErr := notif.Turn.Error; turnErr != nil {
+		// The app-server v2 usageLimitExceeded unit variant decodes as a string.
+		var code string
+		_ = json.Unmarshal(turnErr.CodexErrorInfo, &code)
+		if code == "usageLimitExceeded" {
+			s.finishTurn(id, quotaError{})
+			return
+		}
+		if trimmed := strings.TrimSpace(turnErr.Message); trimmed != "" {
+			message = trimmed
+		}
+	}
+	if !s.scheduleCapacityRetry(id, message) {
+		s.finishTurn(id, errors.New(message))
+	}
+}
+
+// Scoped items and completions belong to the active turn. An accepted start
+// can omit turn/started, so its matching event can install that turn.
+func (s *appServerSession) acceptsTurnEvent(method, threadID, turnID string) bool {
+	if !s.acceptsThreadNotification(method, threadID) {
+		return false
+	}
+	if turnID == "" {
+		return true
+	}
+	s.stateMu.Lock()
+	starting := s.currentTurn == "" && s.userTurn == turnID
+	s.stateMu.Unlock()
+	if starting {
+		s.beginObservedTurn(turnID)
+	}
+	return s.activeTurnID() == turnID
 }
 
 func (s *appServerSession) acceptsThreadNotification(method, threadID string) bool {
@@ -1395,8 +1528,9 @@ func (s *appServerSession) acceptsTurnNotification(method, threadID, turnID stri
 
 	s.stateMu.Lock()
 	currentTurn := s.currentTurn
+	_, retired := s.retiredTurns[turnID]
 	s.stateMu.Unlock()
-	if currentTurn == "" || turnID == currentTurn {
+	if !retired && (currentTurn == "" || turnID == currentTurn) {
 		return true
 	}
 	slog.Debug("codex app-server: ignoring notification for another turn",
@@ -1754,30 +1888,50 @@ func rpcIDToInt64(v any) (int64, bool) {
 	return 0, false
 }
 
-func (s *appServerSession) completeTurn() {
-	s.stateMu.Lock()
-	if s.currentTurn == "" {
-		s.stateMu.Unlock()
-		return
-	}
-	s.currentTurn = ""
-	s.turnRevision++
-	s.stateMu.Unlock()
-	s.flushPendingAsText()
-	s.emit(core.Event{Type: core.EventResult, SessionID: s.CurrentSessionID(), Done: true})
+func (s *appServerSession) completeTurn() { s.finishTurn("", nil) }
+
+func (s *appServerSession) isAutonomousLocked() bool {
+	return s.goalVersion != 0 && s.currentTurn != "" && s.currentTurn != s.userTurn
 }
 
-func (s *appServerSession) failTurn(err error) bool {
+func (s *appServerSession) retireTurnLocked() {
+	if s.retiredTurns == nil {
+		s.retiredTurns = make(map[string]struct{})
+	}
+	s.retiredTurns[s.currentTurn] = struct{}{}
+	if s.currentTurn == s.userTurn {
+		s.userTurn = ""
+		s.clearRetryLocked()
+	}
+	s.setTurnLocked("")
+}
+
+func (s *appServerSession) finishTurn(id string, err error) bool {
 	s.stateMu.Lock()
-	if s.currentTurn == "" {
+	if s.currentTurn == "" || (id != "" && s.currentTurn != id) {
 		s.stateMu.Unlock()
 		return false
 	}
-	s.currentTurn = ""
-	s.turnRevision++
-	s.pendingMsgs = s.pendingMsgs[:0]
+	auto := s.isAutonomousLocked()
+	msgs := s.pendingMsgs
+	s.pendingMsgs = nil
+	s.retireTurnLocked()
 	s.stateMu.Unlock()
-	s.emitError(err)
+
+	event := core.Event{Type: core.EventResult}
+	if err != nil {
+		event = appServerErrorEvent(err)
+	} else {
+		for _, msg := range msgs {
+			if strings.TrimSpace(msg) != "" {
+				s.deliver(core.Event{Type: core.EventText, Content: msg, Autonomous: auto})
+			}
+		}
+	}
+	event.SessionID = s.CurrentSessionID()
+	event.Autonomous = auto
+	event.Done = true
+	s.deliver(event)
 	return true
 }
 
@@ -1794,22 +1948,16 @@ func (s *appServerSession) flushPendingAsThinking() {
 	}
 }
 
-func (s *appServerSession) flushPendingAsText() {
+func (s *appServerSession) emit(event core.Event) {
 	s.stateMu.Lock()
-	msgs := append([]string(nil), s.pendingMsgs...)
-	s.pendingMsgs = s.pendingMsgs[:0]
+	event.Autonomous = s.isAutonomousLocked()
 	s.stateMu.Unlock()
-
-	for _, text := range msgs {
-		if strings.TrimSpace(text) != "" {
-			s.emit(core.Event{Type: core.EventText, Content: text})
-		}
-	}
+	s.deliver(event)
 }
 
-func (s *appServerSession) emit(event core.Event) {
-	s.eventsMu.RLock()
-	defer s.eventsMu.RUnlock()
+func (s *appServerSession) deliver(event core.Event) {
+	s.eventMu.Lock()
+	defer s.eventMu.Unlock()
 	if s.eventsClosed {
 		return
 	}
@@ -1818,21 +1966,50 @@ func (s *appServerSession) emit(event core.Event) {
 		return
 	default:
 	}
-	select {
-	case s.events <- event:
-		return
-	default:
+	if s.pumpDone == nil {
+		select {
+		case s.events <- event:
+			return
+		default:
+		}
+		s.pumpDone = make(chan struct{})
+		go s.pumpOutput(s.pumpDone)
 	}
-	if event.Type == core.EventResult || event.Type == core.EventError || event.Done {
-		// Preserve FIFO and terminal delivery. Close cancels this wait before
-		// taking eventsMu to close the channel.
+	// The RPC reader must stay available for turn/start and approvals even if
+	// the foreground subscriber has not attached yet.
+	if len(s.eventQueue) >= cap(s.events) && !event.Done &&
+		event.Type != core.EventError && event.Type != core.EventResult && event.Type != core.EventGoalStatus {
+		slog.Warn("codex app-server: event queue full, dropping event", "type", event.Type)
+		return
+	}
+	s.eventQueue = append(s.eventQueue, event)
+}
+
+func (s *appServerSession) pumpOutput(done chan struct{}) {
+	for {
+		s.eventMu.Lock()
+		if len(s.eventQueue) == 0 {
+			s.eventQueue = nil
+			s.pumpDone = nil
+			close(done)
+			s.eventMu.Unlock()
+			return
+		}
+		event := s.eventQueue[0]
+		s.eventQueue[0] = core.Event{}
+		s.eventQueue = s.eventQueue[1:]
+		s.eventMu.Unlock()
 		select {
 		case s.events <- event:
 		case <-s.contextDone():
+			s.eventMu.Lock()
+			s.eventQueue = nil
+			s.pumpDone = nil
+			close(done)
+			s.eventMu.Unlock()
+			return
 		}
-		return
 	}
-	slog.Warn("codex appserver: event channel full, dropping event", "type", event.Type)
 }
 
 // A structured, terminal quota refusal; raw provider messages are not retained.
@@ -1840,16 +2017,13 @@ type quotaError struct{}
 
 func (quotaError) Error() string { return "quota exhausted" }
 
-func (s *appServerSession) emitError(err error) {
-	if err == nil {
-		return
-	}
+func appServerErrorEvent(err error) core.Event {
 	event := core.Event{Type: core.EventError, Error: err}
 	var quota quotaError
 	if errors.As(err, &quota) {
 		event.Metadata = map[string]any{"quota_exhausted": true}
 	}
-	s.emit(event)
+	return event
 }
 
 func (s *appServerSession) rejectPending(err error) {
@@ -1871,6 +2045,18 @@ func (s *appServerSession) request(method string, params any, out any) error {
 func (s *appServerSession) requestWithTimeout(method string, params any, out any, timeout time.Duration) error {
 	id := s.nextID.Add(1)
 	ch := make(chan rpcResponseEnvelope, 1)
+	if method == "turn/start" {
+		if !s.startRequest.CompareAndSwap(0, id) {
+			return core.ErrAgentTurnBusy
+		}
+		// A missing acceptance response leaves turn ownership ambiguous. Close the
+		// transport so the bridge can reattach without submitting the input twice.
+		defer func() {
+			if s.startRequest.CompareAndSwap(id, 0) {
+				s.abortTransport()
+			}
+		}()
+	}
 
 	s.pendingMu.Lock()
 	if s.pending == nil {
@@ -1907,7 +2093,7 @@ func (s *appServerSession) requestWithTimeout(method string, params any, out any
 	select {
 	case resp := <-ch:
 		if resp.Error != nil {
-			return fmt.Errorf("%s", strings.TrimSpace(resp.Error.Message))
+			return resp.Error
 		}
 		if out != nil {
 			if err := json.Unmarshal(resp.Result, out); err != nil {
@@ -1970,16 +2156,21 @@ func (s *appServerSession) abortTransport() {
 	if s.cancel != nil {
 		s.cancel()
 	}
+	s.stopProcess()
+}
 
-	s.procMu.Lock()
-	if s.stdin != nil {
-		_ = s.stdin.Close()
-		s.stdin = nil
-	}
-	if s.cmd != nil && s.cmd.Process != nil {
-		_ = s.cmd.Process.Kill()
-	}
-	s.procMu.Unlock()
+func (s *appServerSession) stopProcess() {
+	s.abortOnce.Do(func() {
+		s.procMu.Lock()
+		defer s.procMu.Unlock()
+		if s.stdin != nil {
+			_ = s.stdin.Close()
+			s.stdin = nil
+		}
+		if err := forceKillCmd(s.cmd); err != nil {
+			slog.Debug("codex app-server: process shutdown failed", "error", err)
+		}
+	})
 }
 
 func (s *appServerSession) notify(method string, params any) error {

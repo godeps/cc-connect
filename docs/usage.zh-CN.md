@@ -103,6 +103,10 @@ reset_on_idle_mins = 60
 
 以上沙箱选项适用于未设置 `permission_profile` 的情况。设置命名权限配置后，所有模式均优先使用该配置的文件系统和网络规则。
 
+### Codex 原生目标
+
+将 `backend` 设为 `"app_server"`，使用支持原生目标的 Codex CLI，在需要持续处理任务的会话里发送 `/goal <目标>`。用 `/goal status` 查看目标，`/goal pause` 暂停，`/goal resume` 继续，`/goal clear` 清除。机器人会记录这个会话对应的 Codex 线程。重启时沿用原会话存储、Codex home、工作目录和后端配置，后续进展就能回到原会话。
+
 ### Codex 权限配置
 
 使用 `backend = "app_server"` 时，可通过 `permission_profile` 选择该 Codex 进程配置中的命名权限配置：

@@ -617,6 +617,12 @@ func (sm *SessionManager) ListSessions(userKey string) []*Session {
 	return out
 }
 
+func (sm *SessionManager) active(userKey string) *Session {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	return sm.sessions[sm.activeSession[userKey]]
+}
+
 func (sm *SessionManager) ActiveSessionID(userKey string) string {
 	sm.mu.RLock()
 	defer sm.mu.RUnlock()

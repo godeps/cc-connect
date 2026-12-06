@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -491,7 +492,7 @@ func TestCodexSession_ThreadStartedEmitsSessionID(t *testing.T) {
 	cs.handleEvent(map[string]any{
 		"type":      "thread.started",
 		"thread_id": "thread-before-turn-completed",
-	})
+	}, nil)
 
 	select {
 	case event := <-cs.Events():
@@ -1268,4 +1269,206 @@ func waitForFileLines(t *testing.T, path string, want int) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for %d lines in %s", want, path)
+}
+
+// capacityRetryTestEnv sets up a fake codex CLI whose first `failures`
+// invocations emit a capacity turn.failed (exit 1 + stderr, mirroring the
+// real CLI), and later invocations succeed. Returns the invocation-count
+// file path.
+func capacityRetryTestEnv(t *testing.T) (workDir, countFile string) {
+	t.Helper()
+	workDir = t.TempDir()
+	binDir := filepath.Join(workDir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir bin: %v", err)
+	}
+	countFile = filepath.Join(workDir, "count")
+	script := "#!/bin/sh\n" +
+		"cat > /dev/null\n" +
+		"n=0\n" +
+		"[ -f \"$CODEX_FAKE_COUNT_FILE\" ] && n=$(cat \"$CODEX_FAKE_COUNT_FILE\")\n" +
+		"n=$((n+1))\n" +
+		"echo $n > \"$CODEX_FAKE_COUNT_FILE\"\n" +
+		"failures=\"$CODEX_FAKE_FAILURES\"\n" +
+		"printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"thread-cap\"}'\n" +
+		"if [ \"$n\" -le \"$failures\" ]; then\n" +
+		"  printf '%s\\n' '{\"type\":\"turn.failed\",\"error\":{\"message\":\"Selected model is at capacity. Please try a different model.\"}}'\n" +
+		"  echo 'Selected model is at capacity. Please try a different model.' >&2\n" +
+		"  exit 1\n" +
+		"fi\n" +
+		"printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"content\":\"recovered\"}}'\n" +
+		"printf '%s\\n' '{\"type\":\"turn.completed\"}'\n"
+	writeFakeCodexScript(t, binDir, script, "")
+
+	t.Setenv("CODEX_FAKE_COUNT_FILE", countFile)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return workDir, countFile
+}
+
+func readCountFile(t *testing.T, path string) int {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	n := 0
+	if _, err := fmt.Sscanf(strings.TrimSpace(string(data)), "%d", &n); err != nil {
+		return 0
+	}
+	return n
+}
+
+// Regression: "Selected model is at capacity" turn.failed must not surface as
+// EventError while retry budget remains; the same turn is replayed and its
+// success reaches the user. Pre-fix code emitted EventError on the first
+// capacity failure.
+func TestTurnFailed_CapacityError_RetriesUntilSuccess(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake codex script uses POSIX shell semantics")
+	}
+	origDelays := codexCapacityRetryDelays
+	codexCapacityRetryDelays = []time.Duration{10 * time.Millisecond, 20 * time.Millisecond}
+	defer func() { codexCapacityRetryDelays = origDelays }()
+
+	workDir, countFile := capacityRetryTestEnv(t)
+	t.Setenv("CODEX_FAKE_FAILURES", "2")
+
+	cs, err := newCodexSession(context.Background(), "codex", nil, workDir, "", "", "full-auto", "", "", nil, "", "", "")
+	if err != nil {
+		t.Fatalf("newCodexSession: %v", err)
+	}
+	defer cs.Close()
+
+	if err := cs.Send("hi", "", nil, nil); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+
+	timeout := time.After(10 * time.Second)
+	gotResult, gotNotice := false, false
+	for !gotResult {
+		select {
+		case evt := <-cs.Events():
+			if evt.Type == core.EventError {
+				t.Fatalf("unexpected error event: %v", evt.Error)
+			}
+			if evt.Type == core.EventThinking && strings.Contains(evt.Content, "[Notice] Model at capacity") {
+				gotNotice = true
+			}
+			if evt.Type == core.EventResult && evt.Done {
+				gotResult = true
+			}
+		case <-timeout:
+			t.Fatal("timed out waiting for retried turn to complete")
+		}
+	}
+	if !gotNotice {
+		t.Fatal("expected a capacity retry notice event")
+	}
+	if n := readCountFile(t, countFile); n != 3 {
+		t.Fatalf("codex invocations = %d, want 3 (2 capacity failures + 1 success)", n)
+	}
+}
+
+// Regression: once the retry budget is exhausted the original capacity error
+// must surface to the user exactly as before the fix (no infinite retry).
+func TestTurnFailed_CapacityError_ExhaustsBudgetThenSurfaces(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake codex script uses POSIX shell semantics")
+	}
+	origDelays := codexCapacityRetryDelays
+	codexCapacityRetryDelays = []time.Duration{10 * time.Millisecond, 20 * time.Millisecond}
+	defer func() { codexCapacityRetryDelays = origDelays }()
+
+	workDir, countFile := capacityRetryTestEnv(t)
+	t.Setenv("CODEX_FAKE_FAILURES", "99")
+
+	cs, err := newCodexSession(context.Background(), "codex", nil, workDir, "", "", "full-auto", "", "", nil, "", "", "")
+	if err != nil {
+		t.Fatalf("newCodexSession: %v", err)
+	}
+	defer cs.Close()
+
+	if err := cs.Send("hi", "", nil, nil); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+
+	timeout := time.After(10 * time.Second)
+	gotError, notices := false, 0
+	for !gotError {
+		select {
+		case evt := <-cs.Events():
+			switch evt.Type {
+			case core.EventError:
+				if !strings.Contains(evt.Error.Error(), "at capacity") {
+					t.Fatalf("unexpected error: %v", evt.Error)
+				}
+				gotError = true
+			case core.EventThinking:
+				if strings.Contains(evt.Content, "[Notice] Model at capacity") {
+					notices++
+				}
+			case core.EventResult:
+				t.Fatal("unexpected result: capacity error never recovered but turn completed")
+			}
+		case <-timeout:
+			t.Fatal("timed out waiting for surfaced capacity error")
+		}
+	}
+	if notices != len(codexCapacityRetryDelays) {
+		t.Fatalf("notices = %d, want %d", notices, len(codexCapacityRetryDelays))
+	}
+	if n := readCountFile(t, countFile); n != 1+len(codexCapacityRetryDelays) {
+		t.Fatalf("codex invocations = %d, want %d", n, 1+len(codexCapacityRetryDelays))
+	}
+}
+
+// Non-capacity turn failures keep the pre-fix behavior: immediate EventError,
+// zero retries.
+func TestTurnFailed_NonCapacityError_NoRetry(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake codex script uses POSIX shell semantics")
+	}
+	workDir := t.TempDir()
+	binDir := filepath.Join(workDir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir bin: %v", err)
+	}
+	countFile := filepath.Join(workDir, "count")
+	script := "#!/bin/sh\n" +
+		"cat > /dev/null\n" +
+		"n=0\n" +
+		"[ -f \"$CODEX_FAKE_COUNT_FILE\" ] && n=$(cat \"$CODEX_FAKE_COUNT_FILE\")\n" +
+		"n=$((n+1))\n" +
+		"echo $n > \"$CODEX_FAKE_COUNT_FILE\"\n" +
+		"printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"thread-err\"}'\n" +
+		"printf '%s\\n' '{\"type\":\"turn.failed\",\"error\":{\"message\":\"model exploded for real\"}}'\n"
+	writeFakeCodexScript(t, binDir, script, "")
+	t.Setenv("CODEX_FAKE_COUNT_FILE", countFile)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	cs, err := newCodexSession(context.Background(), "codex", nil, workDir, "", "", "full-auto", "", "", nil, "", "", "")
+	if err != nil {
+		t.Fatalf("newCodexSession: %v", err)
+	}
+	defer cs.Close()
+
+	if err := cs.Send("hi", "", nil, nil); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+
+	select {
+	case evt := <-cs.Events():
+		if evt.Type != core.EventError {
+			t.Fatalf("event type = %v, want error", evt.Type)
+		}
+		if !strings.Contains(evt.Error.Error(), "model exploded") {
+			t.Fatalf("unexpected error text: %v", evt.Error)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for error event")
+	}
+	time.Sleep(100 * time.Millisecond)
+	if n := readCountFile(t, countFile); n != 1 {
+		t.Fatalf("codex invocations = %d, want 1 (no retry for non-capacity errors)", n)
+	}
 }

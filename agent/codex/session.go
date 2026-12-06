@@ -71,6 +71,64 @@ var codexRuntimeConfigTimeout = 1500 * time.Millisecond
 var codexContextUsageRetryDelay = 50 * time.Millisecond
 var codexContextUsageRetryCount = 4
 
+// codexCapacityRetryDelays is the backoff schedule for re-running a turn that
+// Codex rejected because the selected model is at capacity. Its length is the
+// retry budget: after the last delay the original error surfaces to the user.
+var codexCapacityRetryDelays = []time.Duration{5 * time.Second, 15 * time.Second, 30 * time.Second}
+
+// codexCapacityErrorMarkers are substrings that identify a transient upstream
+// capacity rejection. Keep this narrow: a broad match would hide real failures
+// behind silent retries.
+var codexCapacityErrorMarkers = []string{"at capacity"}
+
+// isCodexCapacityError reports whether msg is Codex's transient
+// "Selected model is at capacity" rejection.
+func isCodexCapacityError(msg string) bool {
+	lower := strings.ToLower(msg)
+	for _, marker := range codexCapacityErrorMarkers {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// capacityRetryNotice renders the user-visible hint emitted while a capacity
+// retry is pending. The agent layer has no i18n access, so this follows the
+// "[Notice] " convention already used by agent/reasonix.
+func capacityRetryNotice(attempt, maxAttempts int, delay time.Duration) string {
+	return fmt.Sprintf("[Notice] Model at capacity, retrying in %ds (%d/%d)",
+		int(delay/time.Second), attempt, maxAttempts)
+}
+
+type execCapacityRetry struct {
+	attempts  int
+	scheduled bool
+	delay     time.Duration
+}
+
+func (cs *codexSession) scheduleCapacityRetry(retry *execCapacityRetry, message string) bool {
+	if retry == nil || !isCodexCapacityError(message) || retry.attempts >= len(codexCapacityRetryDelays) {
+		return false
+	}
+
+	retry.delay = codexCapacityRetryDelays[retry.attempts]
+	retry.attempts++
+	retry.scheduled = true
+	cs.pendingMsgs = nil
+	slog.Info("codexSession: model at capacity, scheduling retry",
+		"attempt", retry.attempts, "max_attempts", len(codexCapacityRetryDelays), "delay", retry.delay)
+	notice := core.Event{
+		Type:    core.EventThinking,
+		Content: capacityRetryNotice(retry.attempts, len(codexCapacityRetryDelays), retry.delay),
+	}
+	select {
+	case cs.events <- notice:
+	case <-cs.ctx.Done():
+	}
+	return true
+}
+
 func buildCodexPromptPreamble(systemPrompt string, appendPrompt string) string {
 	var sections []string
 	if systemPrompt = strings.TrimSpace(systemPrompt); systemPrompt != "" {
@@ -156,6 +214,29 @@ func (cs *codexSession) Send(prompt string, messageID string, images []core.Imag
 	if !isResume {
 		prompt = prependCodexPromptPreamble(prompt, cs.promptPreamble)
 	}
+
+	attempt, err := cs.startTurnAttempt(prompt, imagePaths)
+	if err != nil {
+		return err
+	}
+	started = true
+	go cs.runTurn(attempt, prompt, imagePaths)
+	return nil
+}
+
+type execTurnAttempt struct {
+	cmd                *exec.Cmd
+	stdout             io.ReadCloser
+	stderr             *bytes.Buffer
+	eofGrace           time.Duration
+	processWaitTimeout time.Duration
+}
+
+func (cs *codexSession) startTurnAttempt(prompt string, imagePaths []string) (*execTurnAttempt, error) {
+	if !cs.alive.Load() {
+		return nil, fmt.Errorf("session is closed")
+	}
+
 	args := cs.buildExecArgs(prompt, imagePaths)
 	if len(cs.cliExtraArgs) > 0 {
 		args = append(append([]string{}, cs.cliExtraArgs...), args...)
@@ -163,10 +244,10 @@ func (cs *codexSession) Send(prompt string, messageID string, images []core.Imag
 
 	bin, err := resolveCodexExecutable(cs.cmd)
 	if err != nil {
-		return fmt.Errorf("codexSession: resolve CLI: %w", err)
+		return nil, fmt.Errorf("codexSession: resolve CLI: %w", err)
 	}
 
-	slog.Debug("codexSession: launching", "resume", isResume, "args", core.RedactArgs(args))
+	slog.Debug("codexSession: launching", "resume", cs.CurrentSessionID() != "", "args", core.RedactArgs(args))
 
 	cmd := exec.CommandContext(cs.ctx, bin, args...)
 	cmd.Dir = cs.workDir
@@ -184,21 +265,60 @@ func (cs *codexSession) Send(prompt string, messageID string, images []core.Imag
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return fmt.Errorf("codexSession: stdout pipe: %w", err)
+		return nil, fmt.Errorf("codexSession: stdout pipe: %w", err)
 	}
 
 	var stderrBuf bytes.Buffer
 	cmd.Stderr = &stderrBuf
 
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("codexSession: start: %w", err)
+		return nil, fmt.Errorf("codexSession: start: %w", err)
 	}
 	cs.addCmd(cmd)
+	return &execTurnAttempt{
+		cmd: cmd, stdout: stdout, stderr: &stderrBuf,
+		eofGrace: eofGrace, processWaitTimeout: processWaitTimeout,
+	}, nil
+}
 
-	go cs.readLoop(cmd, stdout, &stderrBuf, eofGrace, processWaitTimeout)
-	started = true
+// A retry shares the original turn reservation and starts only after the
+// preceding process has released the persisted thread writer.
+func (cs *codexSession) runTurn(attempt *execTurnAttempt, prompt string, imagePaths []string) {
+	defer cs.wg.Done()
+	defer cs.endTurn()
+	var retry execCapacityRetry
+	for {
+		retry.scheduled = false
+		exited := cs.readLoop(attempt, &retry)
+		if !retry.scheduled {
+			return
+		}
+		if !exited {
+			cs.reportCapacityRetryError(core.ErrAgentTurnReleaseReset)
+			return
+		}
+		timer := time.NewTimer(retry.delay)
+		select {
+		case <-cs.ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		next, err := cs.startTurnAttempt(prompt, imagePaths)
+		if err != nil {
+			cs.reportCapacityRetryError(err)
+			return
+		}
+		attempt = next
+	}
+}
 
-	return nil
+func (cs *codexSession) reportCapacityRetryError(err error) {
+	cs.markTurnCompleted()
+	select {
+	case cs.events <- core.Event{Type: core.EventError, Error: fmt.Errorf("Codex capacity retry: %w", err)}:
+	case <-cs.ctx.Done():
+	}
 }
 
 // beginTurn rejects overlapping prompts while the model is working, but lets a
@@ -412,14 +532,14 @@ func codexImageExt(mime string) string {
 	}
 }
 
-func (cs *codexSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf *bytes.Buffer, eofGrace, processWaitTimeout time.Duration) {
+func (cs *codexSession) readLoop(attempt *execTurnAttempt, retry *execCapacityRetry) (exited bool) {
+	cmd, stdout, stderrBuf := attempt.cmd, attempt.stdout, attempt.stderr
+	eofGrace, processWaitTimeout := attempt.eofGrace, attempt.processWaitTimeout
 	var waitDone chan error
 	terminalSeen := false
 	readDone := make(chan struct{})
 	forceKillWait := codexSessionForceKillWait
-	defer cs.wg.Done()
 	defer func() {
-		defer cs.endTurn()
 		defer cs.removeCmd(cmd)
 		if waitDone == nil {
 			waitDone = make(chan error, 1)
@@ -449,9 +569,12 @@ func (cs *codexSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf 
 				return
 			}
 		}
+		exited = true
 		if waitErr != nil {
 			stderrMsg := strings.TrimSpace(stderrBuf.String())
-			if terminalSeen {
+			if retry.scheduled {
+				slog.Debug("codexSession: rejected attempt exited before capacity retry", "error", waitErr)
+			} else if terminalSeen {
 				// EventResult/EventError has already been delivered. ErrWaitDelay
 				// means only an inherited pipe outlived the codex process.
 				slog.Warn("codexSession: process cleanup after terminal event", "error", waitErr)
@@ -484,28 +607,29 @@ func (cs *codexSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf 
 			return nil
 		}
 
-		cs.handleEvent(raw)
-		if !terminalSeen {
-			kind, _ := raw["type"].(string)
-			if kind == "turn.completed" || kind == "turn.failed" {
-				terminalSeen = true
-				// WaitDelay begins at process exit. This separate timer begins
-				// at the terminal event so a live process or inherited writer
-				// cannot keep readJSONLines waiting forever.
-				waitDone = make(chan error, 1)
-				go func() { waitDone <- cmd.Wait() }()
-				go func() {
-					timer := time.NewTimer(eofGrace)
-					defer timer.Stop()
-					select {
-					case <-readDone:
-					case <-timer.C:
-						slog.Warn("codexSession: stdout remained open after terminal event; closing reader",
-							"grace", eofGrace, "pid", cmd.Process.Pid)
-						_ = stdout.Close()
-					}
-				}()
-			}
+		if terminalSeen {
+			return nil
+		}
+		cs.handleEvent(raw, retry)
+		kind, _ := raw["type"].(string)
+		if kind == "turn.completed" || kind == "turn.failed" {
+			terminalSeen = true
+			// WaitDelay begins at process exit. This separate timer begins
+			// at the terminal event so a live process or inherited writer
+			// cannot keep readJSONLines waiting forever.
+			waitDone = make(chan error, 1)
+			go func() { waitDone <- cmd.Wait() }()
+			go func() {
+				timer := time.NewTimer(eofGrace)
+				defer timer.Stop()
+				select {
+				case <-readDone:
+				case <-timer.C:
+					slog.Warn("codexSession: stdout remained open after terminal event; closing reader",
+						"grace", eofGrace, "pid", cmd.Process.Pid)
+					_ = stdout.Close()
+				}
+			}()
 		}
 		return nil
 	}); err != nil {
@@ -526,6 +650,7 @@ func (cs *codexSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf 
 		return
 	}
 	close(readDone)
+	return
 }
 
 func readJSONLines(r io.Reader, handle func([]byte) error) error {
@@ -553,7 +678,7 @@ func readJSONLines(r io.Reader, handle func([]byte) error) error {
 	}
 }
 
-func (cs *codexSession) handleEvent(raw map[string]any) {
+func (cs *codexSession) handleEvent(raw map[string]any, retry *execCapacityRetry) {
 	eventType, _ := raw["type"].(string)
 
 	switch eventType {
@@ -598,7 +723,6 @@ func (cs *codexSession) handleEvent(raw map[string]any) {
 		}
 
 	case "turn.failed":
-		cs.markTurnCompleted()
 		errMsg := ""
 		if errObj, ok := raw["error"].(map[string]any); ok {
 			errMsg, _ = errObj["message"].(string)
@@ -606,6 +730,10 @@ func (cs *codexSession) handleEvent(raw map[string]any) {
 		if errMsg == "" {
 			errMsg = "turn failed (no details)"
 		}
+		if cs.scheduleCapacityRetry(retry, errMsg) {
+			return
+		}
+		cs.markTurnCompleted()
 		slog.Warn("codexSession: turn failed", "error", errMsg)
 		evt := core.Event{Type: core.EventError, Error: fmt.Errorf("%s", errMsg)}
 		select {
