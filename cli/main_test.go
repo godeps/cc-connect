@@ -643,3 +643,21 @@ func TestRunTopLevelCommandUnknown(t *testing.T) {
 		t.Fatal("runTopLevelCommand() handled unknown command")
 	}
 }
+
+func TestHostManagesNativeBinaryUpdates(t *testing.T) {
+	for _, command := range []string{"update", "check-update"} {
+		opts, err := parseRootCLIOptions([]string{"--config", "unused.toml", command})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := checkHostUpdates("goim", opts.args); err == nil {
+			t.Fatalf("allowed hosted %s", command)
+		}
+		if err := checkHostUpdates("", opts.args); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := checkHostUpdates("goim", []string{"send", "--text", "update"}); err != nil {
+		t.Fatal(err)
+	}
+}

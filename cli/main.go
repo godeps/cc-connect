@@ -229,6 +229,9 @@ var topLevelCommandHandlers = map[string]func([]string){
 
 // BuildInfo describes the cc-connect service code linked into the process.
 type BuildInfo struct {
+	// Host identifies an externally distributed executable, such as "goim v1".
+	// It owns binary updates. Its embedded cc-connect cannot update itself.
+	Host      string
 	Version   string
 	Commit    string
 	BuildTime string
@@ -239,6 +242,11 @@ type BuildInfo struct {
 // the process. Restarts reuse the original os.Args, including any host prefix.
 func Run(args []string, build BuildInfo) {
 	version, commit, buildTime = build.Version, build.Commit, build.BuildTime
+	if build.Host != "" {
+		// The native /upgrade command already handles externally built binaries
+		// through this development-build check.
+		version = "dev"
+	}
 	// Agy hooks require stdout to contain only the final JSON decision. Handle
 	// this internal command before update checks, logging, or normal CLI setup.
 	if len(args) > 0 && args[0] == "_agy-permission-hook" {
@@ -254,10 +262,17 @@ func Run(args []string, build BuildInfo) {
 		os.Exit(2)
 	}
 	if rootOpts.showVersion {
+		if build.Host != "" {
+			fmt.Println(build.Host)
+		}
 		fmt.Printf("cc-connect %s\ncommit:  %s\nbuilt:   %s\n", version, commit, buildTime)
 		return
 	}
 
+	if err := checkHostUpdates(build.Host, rootOpts.args); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
 	checkUpdateAsync()
 	// When started as a daemon (CC_LOG_FILE set), redirect logs to a rotating file.
 	// Pure CLI queries exit above before opening files or checking updates.
@@ -302,6 +317,9 @@ func Run(args []string, build BuildInfo) {
 	}
 
 	core.VersionInfo = fmt.Sprintf("cc-connect %s\ncommit: %s\nbuilt: %s", version, commit, buildTime)
+	if build.Host != "" {
+		core.VersionInfo = build.Host + "\n" + core.VersionInfo
+	}
 	core.CurrentVersion = version
 	core.CurrentCommit = commit
 	core.CurrentBuildTime = buildTime
@@ -1427,6 +1445,13 @@ func Run(args []string, build BuildInfo) {
 	}
 
 	slog.Info("bye")
+}
+
+func checkHostUpdates(host string, args []string) error {
+	if host != "" && len(args) > 0 && (args[0] == "update" || args[0] == "check-update") {
+		return fmt.Errorf("%s manages updates for this executable", host)
+	}
+	return nil
 }
 
 func runTopLevelCommand(args []string) bool {
