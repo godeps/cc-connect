@@ -1,0 +1,5 @@
+//go:build !no_acp
+
+package cli
+
+import _ "github.com/godeps/cc-connect/agent/acp"
