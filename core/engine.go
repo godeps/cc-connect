@@ -12159,10 +12159,6 @@ func (e *Engine) stopInteractiveSessionWithOptions(sessionKey string, notifyQueu
 			slog.Warn("agent session CancelTurn failed, falling back to Close",
 				"session_key", sessionKey, "error", cancelErr)
 			e.interactiveMu.Lock()
-			if e.interactiveStates[sessionKey] != state {
-				e.interactiveMu.Unlock()
-				return true
-			}
 			goto normalCleanup
 		}
 
