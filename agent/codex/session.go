@@ -316,7 +316,7 @@ func (cs *codexSession) runTurn(attempt *execTurnAttempt, prompt string, imagePa
 func (cs *codexSession) reportCapacityRetryError(err error) {
 	cs.markTurnCompleted()
 	select {
-	case cs.events <- core.Event{Type: core.EventError, Error: fmt.Errorf("Codex capacity retry: %w", err)}:
+	case cs.events <- core.Event{Type: core.EventError, Error: fmt.Errorf("codex capacity retry: %w", err)}:
 	case <-cs.ctx.Done():
 	}
 }

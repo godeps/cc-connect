@@ -2574,8 +2574,8 @@ func (e *Engine) Stop() error {
 		slog.Debug("engine.Stop: closing agent session", "session", key)
 		if state.goal != nil {
 			e.closeInteractiveTransport(key, state, as, nil, nil)
-		} else {
-			as.Close()
+		} else if err := as.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("close agent session %s: %w", key, err))
 		}
 	}
 
@@ -6242,7 +6242,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					goalTurn.retry = true
 					sp.discard()
 					return
-				case errors.Is(err, contextCanceledGoalInput):
+				case errors.Is(err, errGoalInputCanceled):
 					sp.discard()
 					return
 				default:

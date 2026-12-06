@@ -416,7 +416,7 @@ func (e *Engine) runGoalInput(g *goalRuntime, fg *goalForeground, lockGen uint64
 		disconnected := g.disconnecting || as == nil || !as.Alive()
 		state.mu.Unlock()
 		if stopped {
-			sendDone <- contextCanceledGoalInput
+			sendDone <- errGoalInputCanceled
 			return
 		}
 		if disconnected {
@@ -442,7 +442,7 @@ func (e *Engine) runGoalInput(g *goalRuntime, fg *goalForeground, lockGen uint64
 	e.processInteractiveEvents(g.state, g.bridge, g.sessions, g.key, input.messageID, time.Now(), stopTyping, sendDone, input.replyCtx, lockGen, fg)
 }
 
-var contextCanceledGoalInput = errors.New("goal input cancelled")
+var errGoalInputCanceled = errors.New("goal input cancelled")
 
 func (e *Engine) acceptGoalInput(g *goalRuntime, fg *goalForeground) {
 	g.state.mu.Lock()

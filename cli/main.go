@@ -1416,7 +1416,9 @@ func Run(args []string, build BuildInfo) {
 		}
 	}
 	if logCloser != nil {
-		logCloser.Close()
+		if err := logCloser.Close(); err != nil {
+			fmt.Fprintf(os.Stderr, "close log file: %v\n", err)
+		}
 	}
 	instanceLock.Release()
 

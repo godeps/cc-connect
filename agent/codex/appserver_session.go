@@ -698,7 +698,7 @@ func (s *appServerSession) requestTurnStart(r *appCapacityRetry) error {
 	}
 	if resp.Turn.ID == "" {
 		s.abortTransport()
-		return errors.New("Codex turn/start returned empty turn id")
+		return errors.New("codex turn/start returned empty turn id")
 	}
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()

@@ -53,11 +53,11 @@ func (s *appServerSession) acquireThreadLock(id string) error {
 	s.eventMu.Lock()
 	defer s.eventMu.Unlock()
 	if s.eventsClosed || !s.alive.Load() {
-		f.Close()
-		return errors.New("Codex transport already closed")
+		_ = f.Close()
+		return errors.New("codex transport already closed")
 	}
 	if err := lockGoalFile(f); err != nil {
-		f.Close()
+		_ = f.Close()
 		return fmt.Errorf("cannot acquire exclusive Codex thread attachment: %w", err)
 	}
 	s.threadLock = f
@@ -231,7 +231,7 @@ func (s *appServerSession) cancelTurn() error {
 		}
 	}
 	if s.GoalStatus() == "active" {
-		return errors.New("Codex goal remains active after pause")
+		return errors.New("codex goal remains active after pause")
 	}
 	for {
 		s.stateMu.Lock()
@@ -256,7 +256,7 @@ func (s *appServerSession) cancelTurn() error {
 			timer.Stop()
 			return s.contextErr()
 		case <-timer.C:
-			return fmt.Errorf("Codex did not confirm interruption of turn %s", turn)
+			return fmt.Errorf("codex did not confirm interruption of turn %s", turn)
 		}
 	}
 }

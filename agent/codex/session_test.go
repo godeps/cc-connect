@@ -1337,7 +1337,7 @@ func TestTurnFailed_CapacityError_RetriesUntilSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newCodexSession: %v", err)
 	}
-	defer cs.Close()
+	defer func() { _ = cs.Close() }()
 
 	if err := cs.Send("hi", "", nil, nil); err != nil {
 		t.Fatalf("Send: %v", err)
@@ -1386,7 +1386,7 @@ func TestTurnFailed_CapacityError_ExhaustsBudgetThenSurfaces(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newCodexSession: %v", err)
 	}
-	defer cs.Close()
+	defer func() { _ = cs.Close() }()
 
 	if err := cs.Send("hi", "", nil, nil); err != nil {
 		t.Fatalf("Send: %v", err)
@@ -1493,7 +1493,7 @@ func TestTurnFailed_NonCapacityError_NoRetry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newCodexSession: %v", err)
 	}
-	defer cs.Close()
+	defer func() { _ = cs.Close() }()
 
 	if err := cs.Send("hi", "", nil, nil); err != nil {
 		t.Fatalf("Send: %v", err)

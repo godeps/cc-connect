@@ -114,7 +114,7 @@ func TestSessionObserverPoll(t *testing.T) {
 			t.Fatal(err)
 		}
 		if _, err := f.WriteString(line); err != nil {
-			f.Close()
+			_ = f.Close()
 			t.Fatal(err)
 		}
 		if err := f.Close(); err != nil {
@@ -278,7 +278,7 @@ func TestSessionObserverOversizeLineDoesNotReforward(t *testing.T) {
 			t.Fatal(err)
 		}
 		if _, err := f.WriteString(line); err != nil {
-			f.Close()
+			_ = f.Close()
 			t.Fatal(err)
 		}
 		if err := f.Close(); err != nil {

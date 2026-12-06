@@ -72,7 +72,7 @@ func (s *appServerSession) retryCapacityTurn(r *appCapacityRetry, wait chan stru
 	if s.currentTurn != "" || s.goalStatus == "active" {
 		s.retry = nil
 		s.stateMu.Unlock()
-		s.deliver(appServerErrorEvent(fmt.Errorf("Codex capacity retry superseded by a new turn")))
+		s.deliver(appServerErrorEvent(fmt.Errorf("codex capacity retry superseded by a new turn")))
 		return
 	}
 	s.stateMu.Unlock()
@@ -84,7 +84,7 @@ func (s *appServerSession) retryCapacityTurn(r *appCapacityRetry, wait chan stru
 		}
 		s.stateMu.Unlock()
 		if pending {
-			s.deliver(appServerErrorEvent(fmt.Errorf("Codex capacity retry: %w", err)))
+			s.deliver(appServerErrorEvent(fmt.Errorf("codex capacity retry: %w", err)))
 		}
 	}
 }

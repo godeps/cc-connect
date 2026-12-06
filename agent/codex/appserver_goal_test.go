@@ -143,7 +143,9 @@ func TestAppServerGoalWithInstalledCodex(t *testing.T) {
 		}
 		for _, e := range events {
 			b, _ := json.Marshal(e)
-			fmt.Fprintf(w, "data: %s\n\n", b)
+			if _, err := fmt.Fprintf(w, "data: %s\n\n", b); err != nil {
+				return // The test client closed this response.
+			}
 		}
 	}))
 	defer server.Close()
@@ -177,7 +179,7 @@ func TestAppServerGoalWithInstalledCodex(t *testing.T) {
 		t.Fatal("resumed another scope")
 	}
 	if duplicate, e := other.ResumeGoalSession(ctx, identity); e == nil {
-		duplicate.Close()
+		_ = duplicate.Close()
 		t.Fatal("allowed concurrent writer")
 	}
 
@@ -245,7 +247,7 @@ func TestAppServerGoalWithInstalledCodex(t *testing.T) {
 		t.Fatal(e)
 	}
 	s = restored.(*appServerSession)
-	t.Cleanup(func() { s.Close() })
+	t.Cleanup(func() { _ = s.Close() })
 	if s.GoalStatus() != "active" {
 		t.Fatalf("lost active goal on restart: %s", s.GoalStatus())
 	}
@@ -327,8 +329,8 @@ func TestAppServerCapacityReplaysConfirmedRejectedInput(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	r, w := io.Pipe()
-	defer r.Close()
-	defer w.Close()
+	defer func() { _ = r.Close() }()
+	defer func() { _ = w.Close() }()
 	original := codexCapacityRetryDelays
 	codexCapacityRetryDelays = []time.Duration{time.Millisecond}
 	defer func() { codexCapacityRetryDelays = original }()
