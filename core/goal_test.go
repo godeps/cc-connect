@@ -48,6 +48,7 @@ type goalTestAgent struct {
 	resumeIDs   []GoalSessionIdentity
 	sent        []string
 	current     *goalTestSession
+	closeErr    error
 	pauseErr    error
 	pauseCalls  int
 	failResumes int
@@ -154,7 +155,7 @@ func (s *goalTestSession) Close() error {
 		s.alive.Store(false)
 		close(s.events)
 	})
-	return nil
+	return s.agent.closeErr
 }
 
 func (s *goalTestSession) emit(event Event) {

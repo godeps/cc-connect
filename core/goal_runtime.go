@@ -26,15 +26,16 @@ type goalRuntime struct {
 	disconnected bool
 
 	// Protected by state.mu.
-	foreground   *goalForeground
-	background   bool
-	pausing      bool
-	hold         bool
-	pausePending bool
-	stopEpoch    uint64
-	enrolled     bool
-	platform     Platform
-	replyCtx     any
+	foreground    *goalForeground
+	background    bool
+	disconnecting bool
+	pausing       bool
+	hold          bool
+	pausePending  bool
+	stopEpoch     uint64
+	enrolled      bool
+	platform      Platform
+	replyCtx      any
 }
 
 type goalForeground struct {
@@ -281,7 +282,7 @@ func (e *Engine) kickGoalQueue(g *goalRuntime) {
 	state := g.state
 	state.mu.Lock()
 	ready := !state.stopped && !g.pausing && !g.background &&
-		state.agentSession != nil && state.agentSession.Alive() &&
+		!g.disconnecting && state.agentSession != nil && state.agentSession.Alive() &&
 		!g.session.HasActiveTurn() && (len(state.pendingMessages) > 0 || state.restartAfterTurn)
 	var lockGen uint64
 	var locked bool
@@ -304,13 +305,18 @@ func (e *Engine) drainGoalQueue(state *interactiveState, lockGen uint64) {
 			state.mu.Unlock()
 			return
 		}
+		if as := state.agentSession; as != nil && !as.Alive() && !g.disconnecting {
+			state.mu.Unlock()
+			e.goalDisconnected(g)
+			continue
+		}
 		if state.agentSession == nil && len(state.pendingMessages) > 0 && !e.hasRecoveringGoal(g.key, g.bridge) {
 			agent, workspaceDir := state.agent, state.workspaceDir
 			state.mu.Unlock()
 			e.drainOrphanedQueue(g.bridge, g.sessions, g.key, agent, workspaceDir, lockGen, state)
 			return
 		}
-		if state.agentSession == nil || !state.agentSession.Alive() || g.background || g.session.HasActiveTurn() {
+		if state.agentSession == nil || !state.agentSession.Alive() || g.disconnecting || g.background || g.session.HasActiveTurn() {
 			g.bridge.Unlock(lockGen)
 			state.mu.Unlock()
 			return
@@ -405,11 +411,16 @@ func (e *Engine) runGoalInput(g *goalRuntime, fg *goalForeground, lockGen uint64
 		defer g.control.Unlock()
 		state := g.state
 		state.mu.Lock()
-		stopped := state.stopped || g.pausing || state.agentSession == nil
+		stopped := state.stopped || g.pausing
 		as := state.agentSession
+		disconnected := g.disconnecting || as == nil || !as.Alive()
 		state.mu.Unlock()
 		if stopped {
 			sendDone <- contextCanceledGoalInput
+			return
+		}
+		if disconnected {
+			sendDone <- errGoalSessionUnavailable
 			return
 		}
 		if input.modeOverride != "" {
@@ -452,6 +463,7 @@ func (e *Engine) goalDisconnected(g *goalRuntime) bool {
 	state.mu.Lock()
 	as := state.agentSession
 	p, replyCtx := state.platform, state.replyCtx
+	g.disconnecting = true
 	state.mu.Unlock()
 	if as == nil || e.ctx.Err() != nil {
 		return false

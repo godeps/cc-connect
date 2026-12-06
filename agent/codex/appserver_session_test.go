@@ -952,6 +952,7 @@ func newTransportTestSession(t *testing.T) *appServerSession {
 	s := &appServerSession{
 		ctx: ctx, cancel: cancel, events: make(chan core.Event, 128),
 		currentTurn: "turn-1",
+		lockHome:    t.TempDir(),
 	}
 	s.threadID.Store("thread-1")
 	s.alive.Store(true)

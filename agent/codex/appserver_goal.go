@@ -129,6 +129,7 @@ func (s *appServerSession) setTurnLocked(id string) {
 		s.turnDone = nil
 	}
 	s.currentTurn = id
+	s.autonomous = id != "" && id != s.userTurn
 	if id != "" {
 		s.turnDone = make(chan struct{})
 	}

@@ -2288,6 +2288,29 @@ func TestCUJ_G4_AgentCrashReturnsErrorAndRecovers(t *testing.T) {
 		}
 	})
 
+	t.Run("ManagedGoalWaitsForConfirmedTeardown", func(t *testing.T) {
+		a := &goalTestAgent{closeErr: errors.New("cannot confirm agent exit")}
+		p := newGoalTestPlatform()
+		e, _ := newTestGoalEngine(t, a, p, "")
+		receiveGoalTestMessage(e, p, "create", "/goal keep working")
+		waitGoalReply(t, p, "answer to /goal keep working", "create")
+
+		_ = a.live().Close()
+		waitGoalReply(t, p, "cannot confirm agent exit", "create")
+		receiveGoalTestMessage(e, p, "after", "continue after disconnect")
+		waitGoalReply(t, p, e.i18n.T(MsgGoalResumeUnsafe), "after")
+		waitGoalTest(t, "failed attachment to release the session", func() bool {
+			return !e.sessions.active(testGoalKey).Busy()
+		})
+		receiveGoalTestMessage(e, p, "retry", "retry after disconnect")
+		waitGoalReply(t, p, e.i18n.T(MsgGoalResumeUnsafe), "retry")
+
+		starts, resumes, inputs, _ := a.calls()
+		if len(starts) != 1 || len(resumes) != 0 || len(inputs) != 1 {
+			t.Fatalf("unconfirmed teardown allowed another writer: starts=%v resumes=%v inputs=%v", starts, resumes, inputs)
+		}
+	})
+
 }
 
 // CUJ-G5 · Tool call failure: agent emits EventError mid-turn (e.g. bash

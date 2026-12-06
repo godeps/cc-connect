@@ -6238,7 +6238,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				switch {
 				case err == nil:
 					e.acceptGoalInput(state.goal, goalTurn)
-				case errors.Is(err, ErrAgentTurnBusy):
+				case errors.Is(err, ErrAgentTurnBusy), errors.Is(err, errGoalSessionUnavailable):
 					goalTurn.retry = true
 					sp.discard()
 					return
@@ -6900,7 +6900,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// open a new card while retaining partialText for turn history.
 			if hasRichCard {
 				if cardMessageID != nil {
-					card := buildResolvedRichCard(CardStatusDone, "", toolSteps, richCardText(), false, e.composeRichStatusFooter(false, turnStart, e.agent, state.agentSession, state.workspaceDir))
+					card := buildResolvedRichCard(CardStatusDone, "", toolSteps, richCardText(), false, e.composeRichStatusFooter(false, turnStart, e.agent, as, state.workspaceDir))
 					if updater, ok := p.(MessageUpdater); ok {
 						if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
 							slog.Debug("rich card: failed to freeze before permission", "platform", p.Name(), "error", err)
@@ -7091,9 +7091,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// and "the agent reported nothing and we guessed from text"
 				// used to look identical here, which is what kept the original
 				// bug invisible.
-				usage, hasReporter := replyFooterContextUsage(state.agentSession)
+				usage, hasReporter := replyFooterContextUsage(as)
 				usageSource := ""
-				if src, ok := state.agentSession.(UsageSourceReporter); ok {
+				if src, ok := as.(UsageSourceReporter); ok {
 					usageSource = src.GetUsageSource()
 				}
 				estimate := contextEstimate + e.autoCompressOverheadTokens
@@ -7331,7 +7331,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 							}
 						}
 					} else if updater, ok := p.(MessageUpdater); ok {
-						card := buildResolvedRichCard(CardStatusDone, "", nil, "", false, e.composeRichStatusFooter(false, turnStart, e.agent, state.agentSession, state.workspaceDir))
+						card := buildResolvedRichCard(CardStatusDone, "", nil, "", false, e.composeRichStatusFooter(false, turnStart, e.agent, as, state.workspaceDir))
 						if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
 							slog.Debug("rich card: failed to finalize empty card on silent reply", "platform", p.Name(), "error", err)
 						}

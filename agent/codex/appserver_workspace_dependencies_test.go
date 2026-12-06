@@ -42,6 +42,10 @@ func TestAppServerSession_WorkspaceDependenciesRegistration(t *testing.T) {
 				if err := json.Unmarshal(p, &request); err != nil {
 					return 0, err
 				}
+				if request.Method == "thread/goal/get" {
+					s.handleResponse(rpcResponseEnvelope{ID: request.ID, Result: json.RawMessage(`{"goal":null}`)})
+					return len(p), nil
+				}
 				gotMethod = request.Method
 				gotTools = request.Params.DynamicTools
 				s.handleResponse(rpcResponseEnvelope{ID: request.ID, Result: json.RawMessage(`{"thread":{"id":"thread-1"}}`)})

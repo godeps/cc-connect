@@ -5,9 +5,19 @@ import "strings"
 // Read-only goal queries and explicit pauses must not wait behind a long
 // autonomous turn. Other controls use the ordinary input/ownership path.
 func (e *Engine) liveGoalCommand(p Platform, msg *Message, args []string) (handled, supported bool) {
-	a, _, key, err := e.commandContext(p, msg)
+	var a Agent
+	var key, workspace string
+	var err error
+	if workspace = e.sendWorkDirForSession(msg.SessionKey); workspace != "" {
+		a, _, err = e.getOrCreateWorkspaceAgent(workspace)
+	} else {
+		a, _, key, workspace, err = e.commandContextWithWorkspace(p, msg)
+	}
 	if err != nil {
 		return false, false
+	}
+	if workspace != "" {
+		key = workspace + ":" + msg.SessionKey
 	}
 	cap, ok := a.(interface{ SupportsGoalCommands() bool })
 	if !ok || !cap.SupportsGoalCommands() {

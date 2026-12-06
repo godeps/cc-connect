@@ -222,6 +222,7 @@ type appServerSession struct {
 	pendingMsgs  []string
 	currentTurn  string
 	userTurn     string
+	autonomous   bool
 	turnDone     chan struct{}
 	retiredTurns map[string]struct{}
 	preambleSent bool
@@ -622,7 +623,7 @@ func (s *appServerSession) Send(prompt string, messageID string, images []core.I
 
 	s.stateMu.Lock()
 	activeTurn := s.currentTurn
-	if s.isAutonomousLocked() || (s.retry != nil && s.retry.wait != nil) {
+	if s.autonomous || (s.retry != nil && s.retry.wait != nil) {
 		s.stateMu.Unlock()
 		return core.ErrAgentTurnBusy
 	}
@@ -1191,6 +1192,9 @@ func (s *appServerSession) Close() error {
 	s.abortTransport()
 	if s.transportDone == nil {
 		s.wg.Wait()
+		s.eventMu.Lock()
+		s.releaseThreadLock()
+		s.eventMu.Unlock()
 	} else {
 		select {
 		case <-s.transportDone:
@@ -1258,7 +1262,7 @@ func (s *appServerSession) readLoop(r io.Reader) {
 				slog.Debug("codex app-server: bad notification envelope", "error", err)
 				return nil
 			}
-			if s.startRequest.Load() != 0 && (strings.HasPrefix(notif.Method, "turn/") || strings.HasPrefix(notif.Method, "item/") || notif.Method == "error" || notif.Method == "thread/tokenUsage/updated") {
+			if s.startRequest.Load() != 0 && isTurnDependentNotification(notif.Method) {
 				s.deferredTurns = append(s.deferredTurns, notif)
 			} else {
 				s.handleNotification(notif.Method, notif.Params)
@@ -1272,6 +1276,15 @@ func (s *appServerSession) readLoop(r io.Reader) {
 	}
 	s.finishTransport(fmt.Errorf("codex app-server connection closed: %w", err))
 	s.stopProcess()
+}
+
+func isTurnDependentNotification(method string) bool {
+	switch method {
+	case "error", "thread/tokenUsage/updated", "thread/goal/updated", "thread/goal/cleared":
+		return true
+	default:
+		return strings.HasPrefix(method, "turn/") || strings.HasPrefix(method, "item/")
+	}
 }
 
 func (s *appServerSession) stderrLoop(r io.Reader) {
@@ -1328,7 +1341,7 @@ func (s *appServerSession) finishTransport(err error) {
 	s.stateMu.Lock()
 	s.alive.Store(false)
 	active := s.currentTurn != "" || (s.retry != nil && s.retry.wait != nil)
-	auto := s.isAutonomousLocked()
+	auto := s.autonomous
 	s.setTurnLocked("")
 	s.userTurn = ""
 	s.pendingMsgs = nil
@@ -1890,10 +1903,6 @@ func rpcIDToInt64(v any) (int64, bool) {
 
 func (s *appServerSession) completeTurn() { s.finishTurn("", nil) }
 
-func (s *appServerSession) isAutonomousLocked() bool {
-	return s.goalVersion != 0 && s.currentTurn != "" && s.currentTurn != s.userTurn
-}
-
 func (s *appServerSession) retireTurnLocked() {
 	if s.retiredTurns == nil {
 		s.retiredTurns = make(map[string]struct{})
@@ -1908,15 +1917,13 @@ func (s *appServerSession) retireTurnLocked() {
 
 func (s *appServerSession) finishTurn(id string, err error) bool {
 	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
 	if s.currentTurn == "" || (id != "" && s.currentTurn != id) {
-		s.stateMu.Unlock()
 		return false
 	}
-	auto := s.isAutonomousLocked()
+	auto := s.autonomous
 	msgs := s.pendingMsgs
 	s.pendingMsgs = nil
-	s.retireTurnLocked()
-	s.stateMu.Unlock()
 
 	event := core.Event{Type: core.EventResult}
 	if err != nil {
@@ -1932,6 +1939,7 @@ func (s *appServerSession) finishTurn(id string, err error) bool {
 	event.Autonomous = auto
 	event.Done = true
 	s.deliver(event)
+	s.retireTurnLocked()
 	return true
 }
 
@@ -1950,7 +1958,7 @@ func (s *appServerSession) flushPendingAsThinking() {
 
 func (s *appServerSession) emit(event core.Event) {
 	s.stateMu.Lock()
-	event.Autonomous = s.isAutonomousLocked()
+	event.Autonomous = s.autonomous
 	s.stateMu.Unlock()
 	s.deliver(event)
 }
